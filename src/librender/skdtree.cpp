@@ -225,6 +225,124 @@ bool ShapeKDTree::rayIntersect(const Ray &ray) const {
     return false;
 }
 
+/* Barycentric weights of 'b' and 'c' at the point of a non-degenerate triangle
+   closest to 'p' (Ericson, "Real-Time Collision Detection", section 5.1.5) */
+static Point2d closestBarycentric(const Point3d &p, const Point3d &a,
+        const Point3d &b, const Point3d &c) {
+    const Vector3d ab = b - a, ac = c - a, ap = p - a;
+    const double d1 = dot(ab, ap), d2 = dot(ac, ap);
+    if (d1 <= 0 && d2 <= 0)
+        return Point2d(0, 0);
+
+    const Vector3d bp = p - b;
+    const double d3 = dot(ab, bp), d4 = dot(ac, bp);
+    if (d3 >= 0 && d4 <= d3)
+        return Point2d(1, 0);
+
+    const double vc = d1*d4 - d3*d2;
+    if (vc <= 0 && d1 >= 0 && d3 <= 0)
+        return Point2d(d1 / (d1 - d3), 0);
+
+    const Vector3d cp = p - c;
+    const double d5 = dot(ab, cp), d6 = dot(ac, cp);
+    if (d6 >= 0 && d5 <= d6)
+        return Point2d(0, 1);
+
+    const double vb = d5*d2 - d1*d6;
+    if (vb <= 0 && d2 >= 0 && d6 <= 0)
+        return Point2d(0, d2 / (d2 - d6));
+
+    const double va = d3*d6 - d5*d4;
+    if (va <= 0 && d4 >= d3 && d5 >= d6) {
+        const double w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return Point2d(1 - w, w);
+    }
+
+    const double invDenom = 1 / (va + vb + vc);
+    return Point2d(vb * invDenom, vc * invDenom);
+}
+
+bool ShapeKDTree::closestPoint(const TriMesh *mesh, const Point &query, Float radius,
+        const Point &ref, Float time, Intersection &its) const {
+    Assert(isBuilt());
+    if (!(radius >= 0))
+        return false;
+
+    IntersectionCache cache;
+    cache.primIndex = KNoTriangleFlag;
+
+    const Triangle *triangles = mesh->getTriangles();
+    const Point *positions = mesh->getVertexPositions();
+    const Point3d center(query);
+    double best = (double) radius * radius;
+    Point closest(0.0f);
+
+    std::pair<const KDNode *, AABB> stack[MTS_KD_MAXDEPTH + 1];
+    int size = 0;
+    stack[size++] = std::make_pair(getRoot(), m_aabb);
+
+    while (size > 0) {
+        const KDNode *node = stack[--size].first;
+        const AABB aabb = stack[size].second;
+        if (TAABB<Point3d>(Point3d(aabb.min), Point3d(aabb.max))
+                .squaredDistanceTo(center) > best)
+            continue;
+
+        if (!node->isLeaf()) {
+            const int axis = node->getAxis();
+            AABB left(aabb), right(aabb);
+            left.max[axis] = right.min[axis] = node->getSplit();
+
+            /* Pop the side that holds the query first */
+            const int side = query[axis] > node->getSplit() ? 1 : 0;
+            stack[size++] = std::make_pair(node->getLeft() + (1 - side), side ? left : right);
+            stack[size++] = std::make_pair(node->getLeft() + side, side ? right : left);
+            continue;
+        }
+
+        for (IndexType entry = node->getPrimStart(); entry != node->getPrimEnd(); ++entry) {
+            IndexType index = m_indices[entry];
+            const IndexType shapeIndex = findShape(index);
+            if (m_shapes[shapeIndex] != mesh)
+                continue;
+
+            const Triangle &tri = triangles[index];
+            const Point3d p0(positions[tri.idx[0]]),
+                          p1(positions[tri.idx[1]]),
+                          p2(positions[tri.idx[2]]);
+            const Vector3d e1 = p1 - p0, e2 = p2 - p0;
+            if (cross(e1, e2).isZero())
+                continue;
+
+            const Point2d uv = closestBarycentric(center, p0, p1, p2);
+            /* Local edges keep world-coordinate roundoff out of the distance */
+            const double distance = ((p0 - center) + e1 * uv.x + e2 * uv.y).lengthSquared();
+
+            if (distance < best || (distance == best && index < cache.primIndex)) {
+                best = distance;
+                closest = Point(p0 + e1 * uv.x + e2 * uv.y);
+                cache.shapeIndex = shapeIndex;
+                cache.primIndex = index;
+                cache.u = (Float) uv.x;
+                cache.v = (Float) uv.y;
+            }
+        }
+    }
+
+    if (cache.primIndex == KNoTriangleFlag)
+        return false;
+
+    const Vector d = closest - ref;
+    its.t = d.length();
+    if (!(its.t > 0))
+        return false;
+
+    fillIntersectionRecord<true>(Ray(ref, d / its.t, time), &cache, its);
+    /* The recomputed barycentric sum can round differently from the point behind t and wi */
+    its.p = closest;
+    return true;
+}
+
 #if defined(MTS_HAS_COHERENT_RT)
 
 /// Ray traversal stack entry for uncoherent ray tracing
