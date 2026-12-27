@@ -22,6 +22,7 @@
 
 #include <mitsuba/render/scene.h>
 #include <mitsuba/render/renderqueue.h>
+#include <atomic>
 
 MTS_NAMESPACE_BEGIN
 
@@ -78,7 +79,10 @@ public:
     inline void flush() { m_scene->flush(m_queue, this); }
 
     /// Cancel a running render job
-    inline void cancel() { m_scene->cancel(); }
+    inline void cancel() { m_cancelRequested = true; m_scene->cancel(); }
+
+    /// Has cancel() been called on this job?
+    inline bool isCancelRequested() const { return m_cancelRequested; }
 
     /// Wait for the job to finish and return whether it was successful
     inline bool wait() { join(); return !m_cancelled; }
@@ -125,6 +129,7 @@ private:
     bool m_ownsSamplerResource;
     bool m_cancelled;
     bool m_interactive;
+    std::atomic<bool> m_cancelRequested{false};
 };
 
 MTS_NAMESPACE_END
