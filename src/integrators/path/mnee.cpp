@@ -25,11 +25,13 @@ MTS_NAMESPACE_BEGIN
 /*! \plugin{mnee}{Path tracer with manifold next event estimation}
  *
  * This integrator accepts the settings of \pluginref{path}. In a surface
- * scene with one area light, it attempts one additional connection from
- * the front of a diffuse surface through one smooth or rough dielectric
- * interface. It shares transmission only for a recoverable path to a
- * rectangle or an isolated mesh light hit whose face normal agrees
- * with the sampled normal to numerical precision.
+ * scene, it attempts one additional connection from the front of a diffuse
+ * surface to a point on an area light through any sequence of smooth and
+ * rough dielectric transmissions, including a \pluginref{blendbsdf} of one of
+ * each with equal indices of refraction. It shares a transmissive path only when
+ * solving again recovers it, and the light hit lies on a rectangle or on an
+ * isolated mesh whose face normal agrees with the sampled normal to
+ * numerical precision.
  */
 class MNEE : public SurfacePathTracer {
 public:
@@ -59,52 +61,85 @@ private:
     class ManifoldConnection {
     public:
         ManifoldConnection(const MNEE &integrator, const RadianceQueryRecord &rRec)
-            : m_integrator(integrator), m_scene(rRec.scene), m_light(NULL),
-              m_receiver(false) {
-            const auto &emitters = m_scene->getEmitters();
-            if (!rRec.medium && !m_scene->hasMedia() && emitters.size() == 1
-                    && emitters[0]->getClass()->getName() == "AreaLight")
-                m_light = emitters[0].get();
-        }
+            : m_integrator(integrator), m_rRec(rRec), m_scene(rRec.scene),
+              m_enabled(!rRec.medium && !m_scene->hasMedia()
+                  && !m_scene->getEmitters().empty()),
+              m_receiver(false), m_active(false) { }
 
         Spectrum begin(const Intersection &its, const BSDF *bsdf, bool canConnect) {
-            /* Keep both endpoints for replay after trace overwrites its. */
-            if (m_receiver && mnee::isInterface(bsdf))
-                m_p = its;
-            else
-                m_p.shape = NULL;
+            /* trace overwrites its, so the suffix keeps its own vertices. */
+            if (m_active && mnee::isInterface(bsdf)) {
+                m_prefix *= m_pdf;
+                /* Holds for emitter samples. sampled records the actual class. */
+                m_path.push_back(mnee::Vertex(its, ESolidAngle));
+            } else {
+                m_active = false;
+            }
 
-            m_receiver = m_light && canConnect && Frame::cosTheta(its.wi) > 0
+            m_receiver = m_enabled && canConnect && Frame::cosTheta(its.wi) > 0
                 && bsdf->getClass()->getName() == "SmoothDiffuse";
             return m_receiver ? connect(its, bsdf) : Spectrum(0.0f);
         }
 
-        void sampled(const Intersection &its, const BSDFSamplingRecord &,
+        void sampled(const Intersection &its, const BSDFSamplingRecord &bRec,
                 const Vector &, Float bsdfPdf) {
             if (m_receiver) {
                 m_x = its;
                 m_xPdf = bsdfPdf;
+                m_path.clear();
+                m_prefix = m_pdf = 1;
+                m_active = true;
+            } else if (m_active && (bRec.sampledType & BSDF::ETransmission)) {
+                m_path.back().measure = BSDF::getMeasure(bRec.sampledType);
+                m_pdf = bsdfPdf;
+            } else {
+                m_active = false;
             }
         }
 
+        /* Runs before sampled for emitter samples, and after it for emitter hits.
+           m_prefix excludes the last vertex in both cases. */
         Float weight(const DirectSamplingRecord &y, Float lightPdf, Float bsdfPdf) const {
-            if (!m_p.shape || y.object != m_light || !transmits(m_p, y))
+            if (!m_active || m_path.empty() || !isAreaLight(y.object)
+                    || !transmits(m_path.back(), y))
                 return 1.0f;
 
-            Float pdf = mnee::pdf(m_scene, m_x, y.p, m_p);
+            double pdf = mnee::pdf(m_scene, m_x, y.p, m_path);
             if (!(pdf > 0))
                 return 1.0f;
 
-            return weights(m_p, y, m_xPdf, lightPdf, bsdfPdf, pdf).ordinary;
+            return weights(m_path, y, m_xPdf, m_prefix, lightPdf, bsdfPdf, pdf).ordinary;
         }
 
     private:
+        static bool isAreaLight(const ConfigurableObject *emitter) {
+            return emitter->getClass()->getName() == "AreaLight";
+        }
+
         static bool transmits(const Intersection &p, const DirectSamplingRecord &y) {
             return dot(y.n, y.d) < 0 && Frame::cosTheta(p.wi) * dot(p.shFrame.n, y.d) < 0;
         }
 
+        /* World direction from path[i] towards the light. */
+        static Vector outgoing(const mnee::Chain &path, size_t i, const Vector &last) {
+            return i + 1 < path.size() ? -path[i+1].toWorld(path[i+1].wi) : last;
+        }
+
+        /* |d(slope)/d(omega_o)| of an ideal transmission, at zero slope. */
+        static double slopeJacobian(const Intersection &p, const Vector &wo) {
+            double cosWi = Frame::cosTheta(p.wi);
+            double cosWo = dot(p.shFrame.n, wo);
+            double eta = mnee::transmission(p.getBSDF()).eta;
+            if (cosWi < 0)
+                eta = 1.0 / eta;
+            double hz = cosWi + eta * cosWo;
+            return hz == 0 ? 0.0 : eta * eta * std::abs(cosWo) / (hz * hz);
+        }
+
         struct Weights {
-            Float ordinary, manifoldFactor;
+            Float ordinary;
+            /* Outside the range of Float for long chains of sharp interfaces */
+            double manifoldFactor;
         };
 
         bool matchesEndpoint(const Intersection &hit, const DirectSamplingRecord &y) const {
@@ -134,106 +169,122 @@ private:
             return !m_scene->rayIntersect(Ray(y.ref, y.d, std::nextafter(hit.t, end), end, y.time));
         }
 
-        Weights weights(const Intersection &p,
-                const DirectSamplingRecord &y, Float xPdf, Float lightPdf,
-                Float bsdfPdf, Float solutionPdf) const {
-            const Weights ordinaryOnly = { 1.0f, 0.0f };
-            if (!(xPdf > 0 && lightPdf >= 0 && bsdfPdf >= 0
-                    && solutionPdf > 0 && p.t > 0 && y.dist > Epsilon))
+        /* prefix is the BSDF sampling density of all vertices but the last.
+           solutionPdf is the value of mnee::sample and mnee::pdf. */
+        Weights weights(const mnee::Chain &path, const DirectSamplingRecord &y,
+                Float xPdf, double prefix, Float lightPdf, Float bsdfPdf,
+                double solutionPdf) const {
+            const Weights ordinaryOnly = { 1.0f, 0.0 };
+            const Intersection &p = path.back();
+            if (!(xPdf > 0 && prefix > 0 && lightPdf >= 0 && bsdfPdf >= 0
+                    && solutionPdf > 0 && y.dist > Epsilon))
                 return ordinaryOnly;
 
             Ray ray(p.p, y.d, Epsilon, y.dist * (1 + ShadowEpsilon), p.time);
             Intersection hit;
-            if (!m_scene->rayIntersect(ray, hit) || hit.shape->getEmitter() != m_light
+            if (!m_scene->rayIntersect(ray, hit) || hit.shape->getEmitter() != y.object
                     || dot(hit.shFrame.n, y.d) >= 0 || !matchesEndpoint(hit, y))
                 return ordinaryOnly;
 
-            Float areaPdf = m_light->pdfPosition(PositionSamplingRecord(hit));
+            PositionSamplingRecord position(hit);
+            position.object = hit.shape->getEmitter();
+            Float areaPdf = m_scene->pdfEmitterPosition(position);
             if (!(areaPdf > 0))
                 return ordinaryOnly;
 
-            double gXP = absDot(p.geoFrame.n, p.toWorld(p.wi)) / ((double) p.t * p.t);
-            double gPY = absDot(y.n, y.d) / ((double) y.dist * y.dist);
-            double geometry = gXP * gPY;
-
-            const BSDF *interfaceBSDF = p.getBSDF();
-            if (BSDF::getMeasure(interfaceBSDF->getType()) == EDiscrete) {
-                /* At zero slope, d(omega_X)/dA_Y = gXP * kappa * gPY / J.
-                   J is the slope Jacobian at P, included in solutionPdf.
-                   The eta squared in kappa belongs to the change of variables. */
-                double cosWi = Frame::cosTheta(p.wi);
-                double cosWo = dot(p.shFrame.n, y.d);
-                double eta = interfaceBSDF->getEta();
-                if (cosWi < 0)
-                    eta = 1.0 / eta;
-                double hz = cosWi + eta * cosWo;
-                if (hz == 0)
-                    return ordinaryOnly;
-                double kappa = eta * eta * std::abs(cosWo) / (hz * hz);
-                geometry *= kappa;
+            double geometry = absDot(y.n, y.d) / ((double) y.dist * y.dist);
+            for (size_t i = 0; i < path.size(); ++i) {
+                const mnee::Vertex &v = path[i];
+                geometry *= absDot(v.geoFrame.n, v.toWorld(v.wi)) / ((double) v.t * v.t);
+                if (v.measure == EDiscrete)
+                    geometry *= slopeJacobian(v, outgoing(path, i, y.d));
             }
 
             /* trace already splits the ordinary share by the power heuristic. */
-            double l = xPdf * geometry * lightPdf;
-            double b = xPdf * geometry * bsdfPdf;
-            double m = (double) areaPdf * solutionPdf;
+            double a = xPdf * geometry * prefix;
+            double l = a * lightPdf;
+            double b = a * bsdfPdf;
+            double m = areaPdf * solutionPdf;
             double ordinary = l*l + b*b;
             double sum = ordinary + m*m;
-            if (!(geometry > 0 && sum > 0) || !std::isfinite(sum))
+            double manifoldFactor = geometry * m / sum;
+            if (!std::isnormal(manifoldFactor))
                 return ordinaryOnly;
-            return { (Float) (ordinary / sum), (Float) (geometry * m / sum) };
+            return { (Float) (ordinary / sum), manifoldFactor };
         }
 
         Spectrum connect(const Intersection &x, const BSDF *bsdf) const {
             Sampler *sampler = m_integrator.m_auxiliary.get();
-            DirectSamplingRecord y(x.p, x.time);
-            m_light->samplePosition(y, sampler->next2D());
-            if (y.measure != EArea || !(y.pdf > 0))
+            PositionSamplingRecord position(x.time);
+            m_scene->sampleEmitterPosition(position, sampler->next2D());
+            if (position.measure != EArea || !(position.pdf > 0)
+                    || !isAreaLight(position.object))
                 return Spectrum(0.0f);
 
-            mnee::Solution solution;
-            if (!mnee::sample(m_scene, x, y.p, sampler->next2D(), solution))
+            const int maxInterfaces = m_integrator.m_maxDepth < 0
+                ? -1 : m_integrator.m_maxDepth - m_rRec.depth - 1;
+            mnee::Chain path;
+            double solutionPdf = mnee::sample(m_scene, x, position.p, sampler,
+                maxInterfaces, path);
+            if (!(solutionPdf > 0))
                 return Spectrum(0.0f);
 
-            const Intersection &p = solution.its;
-            y.ref = p.p;
-            y.d = y.p - p.p;
+            DirectSamplingRecord y(path.back().p, x.time);
+            static_cast<PositionSamplingRecord &>(y) = position;
+            y.d = y.p - y.ref;
             y.dist = y.d.length();
             if (!(y.dist > Epsilon))
                 return Spectrum(0.0f);
             y.d /= y.dist;
-            if (!transmits(p, y))
+            if (!transmits(path.back(), y))
                 return Spectrum(0.0f);
 
-            Vector wo = -p.toWorld(p.wi);
+            Vector wo = -path.front().toWorld(path.front().wi);
             BSDFSamplingRecord diffuse(x, x.toLocal(wo), ERadiance);
-            BSDFSamplingRecord glass(p, p.toLocal(y.d), ERadiance);
             if (m_integrator.m_strictNormals
-                    && (dot(x.geoFrame.n, wo) * Frame::cosTheta(diffuse.wo) <= 0
-                        || dot(p.geoFrame.n, wo) * Frame::cosTheta(p.wi) >= 0
-                        || dot(p.geoFrame.n, y.d) * Frame::cosTheta(glass.wo) <= 0))
+                    && dot(x.geoFrame.n, wo) * Frame::cosTheta(diffuse.wo) <= 0)
                 return Spectrum(0.0f);
 
-            Spectrum radiance = m_light->evalPosition(y) * INV_PI;
-            y.object = m_light;
+            const Emitter *light = static_cast<const Emitter *>(y.object);
+            typedef TSpectrum<double, SPECTRUM_SAMPLES> Product;
+            Product value(light->evalPosition(y) * INV_PI * bsdf->eval(diffuse));
+            double prefix = 1;
+            Float lastPdf = 1;
+            for (size_t i = 0; i < path.size(); ++i) {
+                const mnee::Vertex &p = path[i];
+                wo = outgoing(path, i, y.d);
+                BSDFSamplingRecord glass(p, p.toLocal(wo), ERadiance);
+                if (m_integrator.m_strictNormals
+                        && (dot(p.geoFrame.n, p.toWorld(p.wi)) * Frame::cosTheta(p.wi) <= 0
+                            || dot(p.geoFrame.n, wo) * Frame::cosTheta(glass.wo) <= 0))
+                    return Spectrum(0.0f);
+
+                const BSDF *interfaceBSDF = p.getBSDF();
+                prefix *= lastPdf;
+                lastPdf = interfaceBSDF->pdf(glass, p.measure);
+                value *= Product(interfaceBSDF->eval(glass, p.measure));
+            }
+
             y.measure = ESolidAngle;
-            const BSDF *interfaceBSDF = p.getBSDF();
-            EMeasure measure = BSDF::getMeasure(interfaceBSDF->getType());
-            Float lightPdf = measure == EDiscrete ? 0.0f : m_scene->pdfEmitterDirect(y);
-            Weights w = weights(p, y, bsdf->pdf(diffuse), lightPdf,
-                interfaceBSDF->pdf(glass, measure), solution.pdf);
+            Float lightPdf = path.back().measure == EDiscrete
+                ? 0.0f : m_scene->pdfEmitterDirect(y);
+            Weights w = weights(path, y, bsdf->pdf(diffuse), prefix, lightPdf,
+                lastPdf, solutionPdf);
             if (w.manifoldFactor == 0)
                 return Spectrum(0.0f);
-            return radiance * bsdf->eval(diffuse) * interfaceBSDF->eval(glass, measure)
-                * w.manifoldFactor;
+            return Spectrum(value * w.manifoldFactor);
         }
 
         const MNEE &m_integrator;
+        const RadianceQueryRecord &m_rRec;
         const Scene *m_scene;
-        const Emitter *m_light;
-        bool m_receiver;
-        Intersection m_x, m_p;
-        Float m_xPdf;
+        const bool m_enabled;
+        bool m_receiver, m_active;
+        Intersection m_x;
+        /* Transmissive vertices sampled since m_x, valid while m_active. */
+        mnee::Chain m_path;
+        Float m_xPdf, m_pdf;
+        double m_prefix;
     };
 
     AuxiliaryStream m_auxiliary;

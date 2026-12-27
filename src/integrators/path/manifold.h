@@ -18,161 +18,54 @@
 
 #pragma once
 
-#include <mitsuba/render/scene.h>
+#include "constraints.h"
+#include <mitsuba/render/skdtree.h>
 
 MTS_NAMESPACE_BEGIN
 namespace mnee {
 
-struct Solution {
-    Intersection its;
-    // J = |d(slope)/dA_P| for ideal transmission, q(slope) J for rough transmission.
-    Float pdf;
+/// Components of an interface that transmit, -1 where absent
+struct Transmission {
+    int ideal, rough;
+    /// Relative index of refraction, zero if this is not a supported interface
+    Float eta;
 };
+
+/* A native dielectric, or a blend of a smooth and a rough one with equal eta */
+inline Transmission transmission(const BSDF *bsdf) {
+    const Transmission unsupported = { -1, -1, 0 };
+    if (!bsdf)
+        return unsupported;
+    const std::string &name = bsdf->getClass()->getName();
+    const bool blend = name == "BlendBSDF";
+    if (!blend && name != "SmoothDielectric" && name != "RoughDielectric")
+        return unsupported;
+
+    Transmission result = unsupported;
+    unsigned int kinds = 0;
+    for (int i = 0; i < bsdf->getComponentCount(); ++i) {
+        const unsigned int kind = bsdf->getType(i) & BSDF::EAll;
+        if (kind == BSDF::EDeltaTransmission)
+            result.ideal = i;
+        else if (kind == BSDF::EGlossyTransmission)
+            result.rough = i;
+        kinds |= kind;
+    }
+    if (blend && !(bsdf->getComponentCount() == 4 && kinds ==
+            (BSDF::EDeltaReflection | BSDF::EDeltaTransmission
+            | BSDF::EGlossyReflection | BSDF::EGlossyTransmission)))
+        return unsupported;
+
+    const Float eta = bsdf->getComponentEta(result.ideal >= 0 ? result.ideal : result.rough);
+    if (!(eta > 0 && eta != 1 && std::isfinite(eta))
+            || (blend && bsdf->getComponentEta(result.rough) != eta))
+        return unsupported;
+    result.eta = eta;
+    return result;
+}
 
 inline bool isInterface(const BSDF *bsdf) {
-    if (!bsdf)
-        return false;
-    const std::string &name = bsdf->getClass()->getName();
-    return name == "SmoothDielectric" || name == "RoughDielectric";
-}
-
-struct Seed {
-    const TriMesh *mesh;
-    Vector axis;
-    Float ior, alpha;
-};
-
-inline bool seed(const Scene *scene, const Intersection &x, const Point &y,
-        Intersection &p, Seed &start) {
-    Vector delta = y - x.p;
-    Float length = delta.length();
-    if (!(length > 0 && std::isfinite(length)) ||
-        !scene->rayIntersect(Ray(x.p, delta / length, Epsilon, length, x.time), p) ||
-        p.instance || !(p.t < length))
-        return false;
-
-    const BSDF *bsdf = p.getBSDF();
-    if (!isInterface(bsdf))
-        return false;
-
-    start.mesh = NULL;
-    if (p.shape->getClass()->derivesFrom(MTS_CLASS(TriMesh)))
-        start.mesh = static_cast<const TriMesh *>(p.shape);
-    else if (p.shape->getClass()->getName() != "Rectangle")
-        return false;
-
-    start.axis = Frame(p.shFrame.n).s;
-    start.ior = bsdf->getEta();
-    if (!(start.ior > 0 && start.ior != 1 && std::isfinite(start.ior)))
-        return false;
-
-    if (bsdf->getType() & BSDF::EDeltaTransmission) {
-        start.alpha = 0;
-        return true;
-    }
-    start.alpha = bsdf->getRoughness(p, 1);
-    return start.alpha > 0 && std::isfinite(start.alpha);
-}
-
-const Float replayTolerance = 2e-4f;
-
-struct Constraint {
-    Vector edgeU, edgeV, wi, wo;
-    Vector2 slope, du, dv;
-    Float det, areaJacobian, minDistance;
-    bool transmits;
-};
-
-inline Float triangleDerivatives(const TriMesh &mesh, const Intersection &p,
-        Constraint &c, Vector &dnu, Vector &dnv) {
-    // Barycentric coordinates keep the derivatives independent of texture seams.
-    const Triangle &tri = mesh.getTriangles()[p.primIndex];
-    const Point *positions = mesh.getVertexPositions();
-    const Point &origin = positions[tri.idx[0]];
-    c.edgeU = positions[tri.idx[1]] - origin;
-    c.edgeV = positions[tri.idx[2]] - origin;
-    Vector normal = cross(c.edgeU, c.edgeV);
-    Float area = normal.length();
-    if (!(area > 0))
-        return 0;
-
-    const Normal *normals = mesh.getVertexNormals();
-    if (normals) {
-        const Normal &n = p.shFrame.n;
-        Vector r = p.p - origin;
-        Vector dual = normal / normal.lengthSquared();
-        Float u = dot(cross(r, c.edgeV), dual);
-        Float v = dot(cross(c.edgeU, r), dual);
-        Vector n0 = normals[tri.idx[0]];
-        Vector a = normals[tri.idx[1]] - n0, b = normals[tri.idx[2]] - n0;
-        Float length = (n0 + a*u + b*v).length();
-        if (!(length > 0))
-            return 0;
-        dnu = (a - n*dot(n, a)) / length;
-        dnv = (b - n*dot(n, b)) / length;
-    }
-    return area;
-}
-
-inline bool evaluate(const Seed &start, const Point &x, const Point &y,
-        const Intersection &p, Constraint &c) {
-    const Normal &n = p.shFrame.n;
-    Vector dnu(0.0f), dnv(0.0f);
-    Float area = 1;
-    if (start.mesh) {
-        area = triangleDerivatives(*start.mesh, p, c, dnu, dnv);
-        if (!(area > 0))
-            return false;
-    } else {
-        Frame plane(p.geoFrame.n);
-        c.edgeU = plane.s;
-        c.edgeV = plane.t;
-    }
-
-    // Project the same seed axis at every iterate, including across triangle edges.
-    if ((start.axis - n*dot(start.axis, n)).isZero())
-        return false;
-    Frame frame, du, dv;
-    computeShadingFrame(n, start.axis, frame);
-    computeShadingFrameDerivative(n, start.axis, dnu, dnv, du, dv);
-
-    // The incident ray retains precision lost when subtracting world positions.
-    Vector wi = p.toWorld(p.wi), wo = (y - x) + wi*p.t;
-    Float ri = p.t, ro = wo.length();
-    if (!(ri > 0 && ro > 0))
-        return false;
-    wo /= ro;
-    c.wi = wi;
-    c.wo = wo;
-    c.minDistance = std::min(ri, ro);
-
-    // Both endpoints must survive world-space rounding within the replay tolerance.
-    Float uncertainty = std::numeric_limits<Float>::epsilon()
-        * (Vector(p.p).length() + Vector(y).length());
-    if (uncertainty > replayTolerance * c.minDistance)
-        return false;
-
-    Float ci = dot(n, wi), co = dot(n, wo);
-    Float eta = ci > 0 ? start.ior : 1 / start.ior;
-    Vector h = wi + wo*eta;
-    Vector local = frame.toLocal(h);
-    if (local.z == 0)
-        return false;
-    c.slope = Vector2(local.x, local.y) / local.z;
-
-    auto derivative = [&](const Vector &dp, const Frame &df) {
-        Vector dh = (wi*dot(wi, dp) - dp) / ri + (wo*dot(wo, dp) - dp) * (eta / ro);
-        Vector d = frame.toLocal(dh) + df.toLocal(h);
-        return (Vector2(d.x, d.y) - c.slope*d.z) / local.z;
-    };
-    c.du = derivative(c.edgeU, du);
-    c.dv = derivative(c.edgeV, dv);
-    c.det = c.du.x*c.dv.y - c.du.y*c.dv.x;
-    c.areaJacobian = std::abs(c.det) / area;
-
-    // The oriented microfacet and shading normal must agree on each ray's side.
-    c.transmits = ci*co < 0 && ci*dot(wi, h)*local.z > 0 && co*dot(wo, h)*local.z > 0;
-    return c.areaJacobian > 0 && std::isfinite(c.areaJacobian);
+    return transmission(bsdf).eta != 0;
 }
 
 inline Float slopePdf(Float alpha, const Vector2 &slope) {
@@ -181,92 +74,298 @@ inline Float slopePdf(Float alpha, const Vector2 &slope) {
     return INV_PI * a2 / (denom * denom);
 }
 
-inline bool solve(const Scene *scene, const Intersection &x, const Point &y,
-        const Seed &start, const Vector2 &target, Intersection &p, Constraint &c) {
-    const Shape *shape = p.shape;
-    for (int step = 0; step < 15; ++step) {
-        if (!evaluate(start, x.p, y, p, c))
-            return false;
-        Vector2 residual = target - c.slope;
-        Float u = (residual.x*c.dv.y - residual.y*c.dv.x) / c.det;
-        Float v = (c.du.x*residual.y - c.du.y*residual.x) / c.det;
-        Vector offset = c.edgeU*u + c.edgeV*v;
-        // Reconstructing the short outgoing segment can lose a ray-length ulp.
-        Float roundoff = std::numeric_limits<Float>::epsilon() * p.t;
-        Float tolerance = math::clamp(roundoff, 2e-6f * c.minDistance, 2e-5f * c.minDistance);
-        if (offset.length() <= tolerance)
-            return c.transmits;
+/* Collect the interfaces that the segment from x to y crosses. Each
+   vertex gets the distance and direction to its predecessor. */
+inline bool seed(const Scene *scene, const Intersection &x, const Point &y,
+        int maxInterfaces, std::vector<Seed> &seeds, Chain &path) {
+    seeds.clear();
+    path.clear();
+    Vector d = y - x.p;
+    Float length = d.length();
+    if (!(length > 0 && std::isfinite(length)))
+        return false;
+    d /= length;
 
-        Vector delta = offset - c.wi*p.t;
-        Float length = delta.length();
-        if (!(length > 0 && std::isfinite(length)) ||
-            !scene->rayIntersect(Ray(x.p, delta / length, x.time), p) ||
-            p.shape != shape || p.instance)
+    Float mint = Epsilon, previous = 0;
+    Intersection p;
+    while (scene->rayIntersect(Ray(x.p, d, mint, length, x.time), p)) {
+        mint = std::nextafter(p.t, std::numeric_limits<Float>::infinity());
+        const BSDF *bsdf = p.getBSDF();
+        const Transmission lobes = transmission(bsdf);
+        if (lobes.eta == 0) {
+            /* The solved path may leave x around its own surface */
+            if (p.shape == x.shape && !p.instance)
+                continue;
+            /* The emitter itself, within rounding of y */
+            if (p.shape->isEmitter() && p.t >= length * (1 - ShadowEpsilon))
+                break;
             return false;
+        }
+        if (p.instance || (maxInterfaces >= 0 && (int) seeds.size() >= maxInterfaces))
+            return false;
+
+        Seed start;
+        start.mesh = NULL;
+        if (p.shape->getClass()->derivesFrom(MTS_CLASS(TriMesh)))
+            start.mesh = static_cast<const TriMesh *>(p.shape);
+        else if (p.shape->getClass()->getName() != "Rectangle")
+            return false;
+
+        start.axis = Frame(p.shFrame.n).s;
+        start.ior = lobes.eta;
+        start.classPdf = lobes.ideal >= 0 && lobes.rough >= 0 ? 0.5f : 1.0f;
+
+        start.alpha = 0;
+        if (lobes.rough >= 0) {
+            start.alpha = bsdf->getRoughness(p, lobes.rough);
+            if (!(start.alpha > 0 && std::isfinite(start.alpha)))
+                return false;
+        }
+
+        const Float distance = p.t;
+        p.t -= previous;
+        previous = distance;
+        seeds.push_back(start);
+        path.push_back(Vertex(p, lobes.rough < 0 ? EDiscrete
+            : lobes.ideal < 0 ? ESolidAngle : EInvalidMeasure));
     }
-    return false;
+    return !seeds.empty();
 }
 
-inline Float replayPdf(const Scene *scene, const Intersection &x, const Point &y,
-        const Seed &start, const Intersection &p, const Constraint &c, Intersection &replay) {
-    // Across a fold the same triangle can carry two roots with opposite orientation.
-    Vector2 target = start.alpha == 0 ? Vector2(0.0f) : c.slope;
-    Constraint recovered;
-    if (!solve(scene, x, y, start, target, replay, recovered) ||
-        (start.mesh && p.primIndex != replay.primIndex) ||
-        (c.det < 0) != (recovered.det < 0))
-        return 0;
+/* Move p by 'motion' and project it back onto its shape, adding the correction
+   of the projection to 'motion'. 'delta' leads from the new predecessor 'ref'
+   to the unprojected point, and keeps the precision that subtracting world
+   positions would lose. */
+inline bool project(const Scene *scene, const Seed &start, const Point &ref,
+        Vector &motion, Vector delta, Intersection &p) {
+    const Point query = p.p + motion;
+    const Float roundoff = 4 * std::numeric_limits<Float>::epsilon()
+        * (Vector(query).length() + motion.length());
 
-    Float scale = std::min(c.minDistance, recovered.minDistance);
-    if ((p.p - replay.p).length() > replayTolerance * scale ||
-        (c.wi - recovered.wi).length() > replayTolerance ||
-        (c.wo - recovered.wo).length() > replayTolerance)
-        return 0;
+    Intersection moved = p;
+    if (start.mesh) {
+        /* p itself lies within this radius */
+        if (!scene->getKDTree()->closestPoint(start.mesh, query,
+                motion.length() + roundoff, ref, p.time, moved))
+            return false;
+    } else {
+        const Vector d = query - p.p;
+        const Float du = math::clamp(p.uv.x + dot(d, p.dpdu) / p.dpdu.lengthSquared(),
+                (Float) 0, (Float) 1) - p.uv.x;
+        const Float dv = math::clamp(p.uv.y + dot(d, p.dpdv) / p.dpdv.lengthSquared(),
+                (Float) 0, (Float) 1) - p.uv.y;
+        moved.p = p.p + p.dpdu * du + p.dpdv * dv;
+        moved.uv = Point2(p.uv.x + du, p.uv.y + dv);
+    }
 
-    if (start.alpha == 0)
-        return c.areaJacobian;
-    Float density = c.areaJacobian * slopePdf(start.alpha, c.slope);
+    const Vector correction = moved.p - query;
+    if (correction.length() > roundoff) {
+        delta += correction;
+        motion += correction;
+    }
+    moved.t = delta.length();
+    if (!(moved.t > 0 && std::isfinite(moved.t)))
+        return false;
+    moved.wi = moved.toLocal(-delta / moved.t);
+    p = moved;
+    return true;
+}
+
+/* Every segment up to the last interface reaches its vertex first */
+inline bool visible(const Scene *scene, const Intersection &x,
+        const std::vector<Seed> &seeds, const Chain &path,
+        const std::vector<Constraint> &rows) {
+    Point origin = x.p;
+    Intersection hit;
+    for (size_t i = 0; i < path.size(); ++i) {
+        const Intersection &p = path[i];
+        Ray ray(origin, -p.toWorld(p.wi), Epsilon, p.t * (1 + ShadowEpsilon), x.time);
+        if (!scene->rayIntersect(ray, hit) || hit.shape != p.shape || hit.instance ||
+            (seeds[i].mesh && hit.primIndex != p.primIndex) ||
+            (hit.p - p.p).length() > replayTolerance * rows[i].minDistance)
+            return false;
+        origin = p.p;
+    }
+    return true;
+}
+
+inline double slopeError(const std::vector<Vector2> &targets,
+        const std::vector<Constraint> &rows) {
+    double error = 0;
+    for (size_t i = 0; i < rows.size(); ++i)
+        error += (targets[i] - rows[i].slope).lengthSquared();
+    return error;
+}
+
+/* Move all vertices together until every unscaled Newton step is negligible.
+   Steps may raise the error, and grow past one while it stalls far from a root. */
+inline bool solve(const Scene *scene, const Intersection &x, const Point &y,
+        const std::vector<Seed> &seeds, const std::vector<Vector2> &targets,
+        Chain &path, std::vector<Constraint> &rows, double &determinant) {
+    if (!linearize(x.p, y, seeds, path, targets, rows, determinant))
+        return false;
+
+    Chain trial;
+    std::vector<Constraint> trialRows;
+    Float scale = 1;
+    double error = slopeError(targets, rows);
+    for (int iteration = 0;; ++iteration) {
+        bool converged = true, transmits = true, nearRoot = true;
+        for (size_t i = 0; i < path.size(); ++i) {
+            const Float minDistance = rows[i].minDistance;
+            // Reconstructing a short segment can lose a ray-length ulp.
+            const Float tolerance = math::clamp(
+                std::numeric_limits<Float>::epsilon() * path[i].t,
+                2e-6f * minDistance, 2e-5f * minDistance);
+            converged &= rows[i].offset.length() <= tolerance;
+            transmits &= rows[i].transmits;
+            nearRoot &= rows[i].offset.length() <= 1e-2f * minDistance;
+        }
+        if (converged)
+            return transmits && visible(scene, x, seeds, path, rows);
+        if (iteration == 15)
+            return false;
+
+        if (nearRoot)
+            scale = std::min((Float) 1, scale);
+
+        trial = path;
+        bool valid = true;
+        Vector predecessorMotion(0.0f);
+        for (size_t i = 0; valid && i < path.size(); ++i) {
+            Vector motion = rows[i].offset * scale;
+            const Vector delta = motion - predecessorMotion
+                - path[i].toWorld(path[i].wi) * path[i].t;
+            valid = project(scene, seeds[i], i > 0 ? trial[i-1].p : x.p,
+                motion, delta, trial[i]);
+            predecessorMotion = motion;
+        }
+
+        double trialDeterminant;
+        if (valid && linearize(x.p, y, seeds, trial, targets, trialRows, trialDeterminant)) {
+            path.swap(trial);
+            rows.swap(trialRows);
+            determinant = trialDeterminant;
+
+            const double previous = error;
+            error = slopeError(targets, rows);
+            if (error <= 0.25 * previous)
+                scale = 1;
+            else if (error < previous)
+                scale = std::min((Float) 2, 2 * scale);
+            else
+                scale = std::min((Float) 1, 2 * scale);
+        } else {
+            scale *= 0.5f;
+        }
+    }
+}
+
+inline double areaDensity(const std::vector<Seed> &seeds,
+        const std::vector<Constraint> &rows, double determinant) {
+    double density = std::abs(determinant);
+    for (size_t i = 0; i < seeds.size(); ++i) {
+        density *= seeds[i].classPdf;
+        if (seeds[i].alpha > 0)
+            density *= slopePdf(seeds[i].alpha, rows[i].slope);
+    }
     return std::isfinite(density) ? density : 0;
 }
 
-inline bool sample(const Scene *scene, const Intersection &x, const Point &y,
-        const Point2 &u, Solution &result) {
-    Seed start;
-    Intersection initial;
-    if (!seed(scene, x, y, initial, start))
-        return false;
+/* Density of 'path', or zero unless solving again from 'initial' recovers it */
+inline double replayPdf(const Scene *scene, const Intersection &x, const Point &y,
+        const std::vector<Seed> &seeds, const Chain &initial, const Chain &path,
+        const std::vector<Constraint> &rows, double determinant) {
+    std::vector<Vector2> targets(seeds.size(), Vector2(0.0f));
+    for (size_t i = 0; i < seeds.size(); ++i)
+        if (seeds[i].alpha > 0)
+            targets[i] = rows[i].slope;
 
-    Vector2 target(0.0f);
-    if (start.alpha > 0) {
-        if (!(u.x >= 0 && u.x < 1))
-            return false;
-        Float radius = start.alpha * std::sqrt(u.x / (1 - u.x));
-        Float phi = 2 * M_PI * u.y;
-        target = Vector2(std::cos(phi), std::sin(phi)) * radius;
+    // Across a fold the same triangle can carry two roots with opposite orientation.
+    Chain replay = initial;
+    std::vector<Constraint> recovered;
+    double recoveredDeterminant;
+    if (!solve(scene, x, y, seeds, targets, replay, recovered, recoveredDeterminant) ||
+        (determinant < 0) != (recoveredDeterminant < 0))
+        return 0;
+
+    for (size_t i = 0; i < seeds.size(); ++i) {
+        const Float scale = std::min(rows[i].minDistance, recovered[i].minDistance);
+        if ((seeds[i].mesh && path[i].primIndex != replay[i].primIndex) ||
+            (path[i].p - replay[i].p).length() > replayTolerance * scale ||
+            (rows[i].wi - recovered[i].wi).length() > replayTolerance ||
+            (rows[i].wo - recovered[i].wo).length() > replayTolerance)
+            return 0;
     }
-
-    Constraint c;
-    result.its = initial;
-    if (!solve(scene, x, y, start, target, result.its, c))
-        return false;
-
-    // Only rough transmission can change its target when replaying the measured slope.
-    result.pdf = start.alpha == 0 ? c.areaJacobian
-        : replayPdf(scene, x, y, start, result.its, c, initial);
-    return result.pdf > 0;
+    return areaDensity(seeds, rows, determinant);
 }
 
-inline Float pdf(const Scene *scene, const Intersection &x, const Point &y,
-        const Intersection &p) {
-    Seed start;
-    Intersection initial;
-    if (!seed(scene, x, y, initial, start) || p.shape != initial.shape || p.instance)
+/**
+ * Connect x to y through the interfaces on the straight segment between them.
+ * A negative 'maxInterfaces' permits any number. 'path' receives the interior
+ * vertices and the drawn class of each.
+ *
+ * Returns the joint area density of the vertices, without the density of y, or
+ * zero if there is no connection.
+ */
+inline double sample(const Scene *scene, const Intersection &x, const Point &y,
+        Sampler *sampler, int maxInterfaces, Chain &path) {
+    std::vector<Seed> seeds;
+    if (!seed(scene, x, y, maxInterfaces, seeds, path))
         return 0;
 
-    Constraint c;
-    if (!evaluate(start, x.p, y, p, c) || !c.transmits)
+    std::vector<Vector2> targets(seeds.size(), Vector2(0.0f));
+    bool rough = false;
+    for (size_t i = 0; i < seeds.size(); ++i) {
+        if (path[i].measure == EInvalidMeasure)
+            path[i].measure = sampler->next1D() < seeds[i].classPdf
+                ? EDiscrete : ESolidAngle;
+        if (path[i].measure == EDiscrete) {
+            seeds[i].alpha = 0;
+            continue;
+        }
+        const Point2 u = sampler->next2D();
+        if (!(u.x >= 0 && u.x < 1))
+            return 0;
+        const Float radius = seeds[i].alpha * std::sqrt(u.x / (1 - u.x));
+        const Float phi = 2 * M_PI * u.y;
+        targets[i] = Vector2(std::cos(phi), std::sin(phi)) * radius;
+        rough = true;
+    }
+
+    const Chain initial = path;
+    std::vector<Constraint> rows;
+    double determinant;
+    if (!solve(scene, x, y, seeds, targets, path, rows, determinant))
         return 0;
-    return replayPdf(scene, x, y, start, p, c, initial);
+
+    // Only rough transmission can change its target when replaying the measured slope.
+    return rough ? replayPdf(scene, x, y, seeds, initial, path, rows, determinant)
+        : areaDensity(seeds, rows, determinant);
+}
+
+/// Density with which sample() returns 'path', including its classes
+inline double pdf(const Scene *scene, const Intersection &x, const Point &y,
+        const Chain &path) {
+    std::vector<Seed> seeds;
+    Chain initial;
+    if (!seed(scene, x, y, (int) path.size(), seeds, initial) || initial.size() != path.size())
+        return 0;
+    for (size_t i = 0; i < path.size(); ++i) {
+        if (path[i].shape != initial[i].shape || path[i].instance)
+            return 0;
+        if (path[i].measure == EDiscrete)
+            seeds[i].alpha = 0;
+    }
+
+    std::vector<Constraint> rows;
+    double determinant;
+    if (!linearize(x.p, y, seeds, path, std::vector<Vector2>(), rows, determinant))
+        return 0;
+    for (size_t i = 0; i < rows.size(); ++i)
+        if (!rows[i].transmits)
+            return 0;
+    return replayPdf(scene, x, y, seeds, initial, path, rows, determinant);
 }
 
 } // namespace mnee

@@ -451,6 +451,16 @@ public:
     virtual Float getEta() const;
 
     /**
+     * \brief Return the relative index of refraction for transmission
+     * by the given BSDF component
+     *
+     * The default implementation returns \ref getEta().
+     */
+    virtual Float getComponentEta(int /* component */) const {
+        return getEta();
+    }
+
+    /**
      * \brief For rough BSDFs: return the root mean square
      * surface roughness of the given BSDF component
      *
