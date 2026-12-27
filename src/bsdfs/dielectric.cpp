@@ -390,6 +390,10 @@ public:
         return m_eta;
     }
 
+    Spectrum getSpecularReflectance(const Intersection &its) const {
+        return m_specularReflectance->eval(its);
+    }
+
     Float getRoughness(const Intersection &its, int component) const {
         return 0.0f;
     }
