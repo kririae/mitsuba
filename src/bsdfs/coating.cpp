@@ -375,6 +375,12 @@ public:
         return SmoothCoating::sample(bRec, pdf, sample);
     }
 
+    Spectrum getSpecularReflectance(const Intersection &its) const {
+        Float alpha = fresnelDielectricExt(std::abs(Frame::cosTheta(its.wi)), m_eta);
+        return alpha * m_specularReflectance->eval(its)
+            + (1 - alpha) * m_nested->getSpecularReflectance(its);
+    }
+
     Float getRoughness(const Intersection &its, int component) const {
         return component < (int) m_components.size()-1
             ? m_nested->getRoughness(its, component) : (Float) 0;
