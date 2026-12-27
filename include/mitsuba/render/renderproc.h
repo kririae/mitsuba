@@ -62,6 +62,9 @@ public:
     void setPixelFormat(Bitmap::EPixelFormat pixelFormat,
         int channelCount = -1, bool warnInvalid = false);
 
+    /// Do not report progress (the caller tracks it across several processes)
+    void disableProgress() { m_trackProgress = false; }
+
     // ======================================================================
     //! @{ \name Implementation of the ParallelProcess interface
     // ======================================================================
@@ -90,6 +93,7 @@ protected:
     Bitmap::EPixelFormat m_pixelFormat;
     int m_channelCount;
     bool m_warnInvalid;
+    bool m_trackProgress = true;
 };
 
 MTS_NAMESPACE_END

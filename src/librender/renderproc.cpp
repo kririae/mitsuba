@@ -143,7 +143,8 @@ void BlockedRenderProcess::processResult(const WorkResult *result, bool cancelle
     const ImageBlock *block = static_cast<const ImageBlock *>(result);
     UniqueLock lock(m_resultMutex);
     m_film->put(block);
-    m_progress->update(++m_resultCount);
+    if (m_progress)
+        m_progress->update(++m_resultCount);
     lock.unlock();
     m_queue->signalWorkEnd(m_parent, block, cancelled);
 }
@@ -174,9 +175,11 @@ void BlockedRenderProcess::bindResource(const std::string &name, int id) {
             Log(EError, "The block size must be larger than the image reconstruction filter radius!");
 
         BlockedImageProcess::init(offset, size, m_blockSize);
-        if (m_progress)
-            delete m_progress;
-        m_progress = new ProgressReporter("Rendering", m_numBlocksTotal, m_parent);
+        if (m_trackProgress) {
+            if (m_progress)
+                delete m_progress;
+            m_progress = new ProgressReporter("Rendering", m_numBlocksTotal, m_parent);
+        }
     }
     BlockedImageProcess::bindResource(name, id);
 }
