@@ -107,6 +107,22 @@ private:
         return m_distribution == GuideDistribution::GGX ? "ggx" : "minimax";
     }
 
+    /* Estimates direct light along X -> P -> Y a second time, where X is a
+       diffuse receiver, P a dielectric point and Y the area light. The one
+       ordinary BSDF sample at X has density p, and the N = guideSamples guide
+       samples have density q. Balance weights give the strategies these shares
+
+           ordinary   p / (p + N q)
+           guided     N q / (p + N q)
+
+       A guided sample is one of N with throughput F / q, where F is the BSDF
+       times cosine at X. With D estimating the light that P transmits, it adds
+
+           (1 / N) (F / q) (N q / (p + N q)) D = F D / (p + N q)
+
+       The ordinary path multiplies its own D at P by the ordinary share.
+       Reflection at P and longer paths keep full weight. Guide samples use a
+       separate random stream and leave the ordinary walk unchanged. */
     class GuidedConnection {
     public:
         GuidedConnection(const GuidedNEE &integrator, const RadianceQueryRecord &rRec)
@@ -115,20 +131,17 @@ private:
             if (integrator.m_guideSamples == 0 || rRec.medium || m_scene->hasMedia())
                 return;
             const auto &emitters = m_scene->getEmitters();
-            if (emitters.size() == 1 && emitters[0]->getClass()->getName() == "AreaLight"
-                    && emitters[0]->getShape())
+            if (emitters.size() == 1 && emitters[0]->getClass()->getName() == "AreaLight")
                 m_light = emitters[0].get();
         }
 
         Spectrum begin(const Intersection &its, const BSDF *bsdf, bool canConnect) {
-            m_weight = 1.0f;
-            if (m_nextWeight != 1.0f && isGuideGlass(bsdf)) {
-                m_weight = m_nextWeight;
-                m_normal = its.shFrame.n;
-                m_cosWi = Frame::cosTheta(its.wi);
-                m_sampledType = 0;
-            }
+            /* The share staged at X lasts one vertex and applies if that is P */
+            m_weight = isGuideGlass(bsdf) ? m_nextWeight : 1.0f;
             m_nextWeight = 1.0f;
+            m_normal = its.shFrame.n;
+            m_cosWi = Frame::cosTheta(its.wi);
+            m_sampledType = 0;
 
             if (!m_light || !canConnect || Frame::cosTheta(its.wi) <= 0
                     || bsdf->getClass()->getName() != "SmoothDiffuse") {
@@ -145,6 +158,7 @@ private:
             const int count = m_integrator.m_guideSamples;
             for (int i = 0; i < count; ++i) {
                 Point2 u = sampler->next2D();
+                /* Jittered strata in [0, 1). A failed sample is not redrawn */
                 u.x = std::min((Float) ((i + (double) u.x) / count), ONE_MINUS_EPS);
                 result += connect(its, bsdf, m_guide.sample(u), sampler);
             }
@@ -154,18 +168,14 @@ private:
         void sampled(const Intersection &, const BSDFSamplingRecord &bRec,
                 const Vector &wo, Float bsdfPdf) {
             m_sampledType = bRec.sampledType;
-            if (!m_guide.valid() || BSDF::getMeasure(bRec.sampledType) != ESolidAngle
-                    || !(bsdfPdf > 0) || !std::isfinite(bsdfPdf))
-                return;
-
-            Float q = m_guide.pdf(wo);
-            if (q > 0 && std::isfinite(q))
-                m_nextWeight = bsdfPdf / (bsdfPdf + m_integrator.m_guideSamples * q);
+            if (m_guide.valid())
+                m_nextWeight = bsdfPdf
+                    / (bsdfPdf + m_integrator.m_guideSamples * m_guide.pdf(wo));
         }
 
         Float weight(const DirectSamplingRecord &dRec, Float, Float) const {
-            if (m_weight == 1.0f || dRec.object != m_light)
-                return 1.0f;
+            /* Light samples call this before sampled() and are classified by
+               side. BSDF hits call it after and are classified by sampled type */
             bool transmitted = m_sampledType ? (m_sampledType & BSDF::ETransmission)
                 : m_cosWi * dot(m_normal, dRec.d) < 0;
             return transmitted ? m_weight : 1.0f;
@@ -178,10 +188,6 @@ private:
             Float cosTheta = Frame::cosTheta(bRec.wo);
             if (cosTheta <= 0 || (m_integrator.m_strictNormals
                     && dot(x.geoFrame.n, wo) * cosTheta <= 0))
-                return Spectrum(0.0f);
-
-            Float p = bsdf->pdf(bRec), q = m_guide.pdf(wo);
-            if (!(p > 0 && q > 0) || !std::isfinite(p) || !std::isfinite(q))
                 return Spectrum(0.0f);
 
             RayDifferential ray(x.p, wo, x.time);
@@ -197,14 +203,25 @@ private:
             if (glass->getType() & BSDF::ESmooth)
                 direct = sampleLight(its, glass, sampler);
             direct += sampleBSDF(its, glass, sampler);
+
+            Float p = bsdf->pdf(bRec), q = m_guide.pdf(wo);
             return bsdf->eval(bRec) * direct / (p + m_integrator.m_guideSamples * q);
         }
 
+        /* D adds a light sample and a BSDF sample at P. With M = neeSamples,
+           light density pl and BSDF density pb, their power weights are
+
+               light   (M pl)^2 / ((M pl)^2 + pb^2)
+               BSDF    pb^2 / ((M pl)^2 + pb^2)
+
+           The ordinary path averages M light samples under these weights, so
+           the one sample here has the same mean. An ideal dielectric takes no
+           light sample and its BSDF weight is one. */
         Spectrum sampleLight(const Intersection &its, const BSDF *glass,
                 Sampler *sampler) const {
             DirectSamplingRecord dRec(its);
             Spectrum value = m_scene->sampleEmitterDirect(dRec, sampler->next2D());
-            if (value.isZero() || !(dRec.pdf > 0) || !std::isfinite(dRec.pdf))
+            if (value.isZero())
                 return Spectrum(0.0f);
 
             BSDFSamplingRecord bRec(its, its.toLocal(dRec.d), ERadiance);
@@ -213,10 +230,8 @@ private:
                     && dot(its.geoFrame.n, dRec.d) * cosTheta <= 0))
                 return Spectrum(0.0f);
 
-            Float pdf = dRec.measure == ESolidAngle ? glass->pdf(bRec) : 0.0f;
-            if (pdf < 0 || !std::isfinite(pdf))
-                return Spectrum(0.0f);
-            return value * glass->eval(bRec) * miWeight(m_integrator.m_neeSamples * dRec.pdf, pdf);
+            return value * glass->eval(bRec)
+                * miWeight(m_integrator.m_neeSamples * dRec.pdf, glass->pdf(bRec));
         }
 
         Spectrum sampleBSDF(const Intersection &its, const BSDF *glass,
@@ -224,8 +239,7 @@ private:
             BSDFSamplingRecord bRec(its, sampler, ERadiance);
             Float pdf;
             Spectrum value = glass->sample(bRec, pdf, sampler->next2D());
-            if (value.isZero() || !(bRec.sampledType & BSDF::ETransmission)
-                    || !(pdf > 0) || !std::isfinite(pdf))
+            if (value.isZero() || !(bRec.sampledType & BSDF::ETransmission))
                 return Spectrum(0.0f);
 
             Ray ray(its.p, its.toWorld(bRec.wo), its.time);
@@ -244,8 +258,6 @@ private:
             DirectSamplingRecord dRec(its);
             dRec.setQuery(ray, hit);
             Float lightPdf = m_scene->pdfEmitterDirect(dRec);
-            if (lightPdf < 0 || !std::isfinite(lightPdf))
-                return Spectrum(0.0f);
             return value * radiance * miWeight(pdf, m_integrator.m_neeSamples * lightPdf);
         }
 
