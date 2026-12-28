@@ -34,8 +34,6 @@ struct Transmission {
 /* A native dielectric, or a blend of a smooth and a rough one with equal eta */
 inline Transmission transmission(const BSDF *bsdf) {
     const Transmission unsupported = { -1, -1, 0 };
-    if (!bsdf)
-        return unsupported;
     const std::string &name = bsdf->getClass()->getName();
     const bool blend = name == "BlendBSDF";
     if (!blend && name != "SmoothDielectric" && name != "RoughDielectric")
@@ -57,8 +55,7 @@ inline Transmission transmission(const BSDF *bsdf) {
         return unsupported;
 
     const Float eta = bsdf->getComponentEta(result.ideal >= 0 ? result.ideal : result.rough);
-    if (!(eta > 0 && eta != 1 && std::isfinite(eta))
-            || (blend && bsdf->getComponentEta(result.rough) != eta))
+    if (eta == 1 || (blend && bsdf->getComponentEta(result.rough) != eta))
         return unsupported;
     result.eta = eta;
     return result;
@@ -68,6 +65,8 @@ inline bool isInterface(const BSDF *bsdf) {
     return transmission(bsdf).eta != 0;
 }
 
+/* GGX slope density of width alpha, which proposes the slope targets of rough
+   interfaces whatever distribution their material uses */
 inline Float slopePdf(Float alpha, const Vector2 &slope) {
     Float a2 = alpha * alpha;
     Float denom = a2 + slope.lengthSquared();
@@ -82,7 +81,7 @@ inline bool seed(const Scene *scene, const Intersection &x, const Point &y,
     path.clear();
     Vector d = y - x.p;
     Float length = d.length();
-    if (!(length > 0 && std::isfinite(length)))
+    if (length == 0)
         return false;
     d /= length;
 
@@ -94,7 +93,7 @@ inline bool seed(const Scene *scene, const Intersection &x, const Point &y,
         const Transmission lobes = transmission(bsdf);
         if (lobes.eta == 0) {
             /* The solved path may leave x around its own surface */
-            if (p.shape == x.shape && !p.instance)
+            if (p.shape == x.shape && p.instance == x.instance)
                 continue;
             /* The emitter itself, within rounding of y */
             if (p.shape->isEmitter() && p.t >= length * (1 - ShadowEpsilon))
@@ -118,7 +117,8 @@ inline bool seed(const Scene *scene, const Intersection &x, const Point &y,
         start.alpha = 0;
         if (lobes.rough >= 0) {
             start.alpha = bsdf->getRoughness(p, lobes.rough);
-            if (!(start.alpha > 0 && std::isfinite(start.alpha)))
+            /* A slope density needs a positive width */
+            if (start.alpha <= 0)
                 return false;
         }
 
@@ -164,7 +164,7 @@ inline bool project(const Scene *scene, const Seed &start, const Point &ref,
         motion += correction;
     }
     moved.t = delta.length();
-    if (!(moved.t > 0 && std::isfinite(moved.t)))
+    if (moved.t == 0)
         return false;
     moved.wi = moved.toLocal(-delta / moved.t);
     p = moved;
@@ -180,7 +180,7 @@ inline bool visible(const Scene *scene, const Intersection &x,
     for (size_t i = 0; i < path.size(); ++i) {
         const Intersection &p = path[i];
         Ray ray(origin, -p.toWorld(p.wi), Epsilon, p.t * (1 + ShadowEpsilon), x.time);
-        if (!scene->rayIntersect(ray, hit) || hit.shape != p.shape || hit.instance ||
+        if (!scene->rayIntersect(ray, hit) || hit.shape != p.shape || hit.instance != p.instance ||
             (seeds[i].mesh && hit.primIndex != p.primIndex) ||
             (hit.p - p.p).length() > replayTolerance * rows[i].minDistance)
             return false;
@@ -261,24 +261,32 @@ inline bool solve(const Scene *scene, const Intersection &x, const Point &y,
     }
 }
 
+/* Joint density of all interface vertices P per unit area, given X and Y.
+   Sampling draws a scattering class per interface and a target slope s for each
+   rough one. Solving the constraints maps the slopes to P, so
+       pdf(P) = |det ds/dP| * prod classPdf * prod_rough slopePdf(s_i).
+   An ideal interface has the fixed target s_i = 0. It adds its rows to the
+   determinant and no slope density. */
 inline double areaDensity(const std::vector<Seed> &seeds,
         const std::vector<Constraint> &rows, double determinant) {
     double density = std::abs(determinant);
     for (size_t i = 0; i < seeds.size(); ++i) {
         density *= seeds[i].classPdf;
-        if (seeds[i].alpha > 0)
+        if (seeds[i].alpha != 0)
             density *= slopePdf(seeds[i].alpha, rows[i].slope);
     }
-    return std::isfinite(density) ? density : 0;
+    return density;
 }
 
-/* Density of 'path', or zero unless solving again from 'initial' recovers it */
+/* Density of 'path', or zero unless solving again from 'initial' recovers it.
+   sample() starts every solve at 'initial', so only the roots that this solve
+   reaches from their own slopes belong to its distribution. */
 inline double replayPdf(const Scene *scene, const Intersection &x, const Point &y,
         const std::vector<Seed> &seeds, const Chain &initial, const Chain &path,
         const std::vector<Constraint> &rows, double determinant) {
     std::vector<Vector2> targets(seeds.size(), Vector2(0.0f));
     for (size_t i = 0; i < seeds.size(); ++i)
-        if (seeds[i].alpha > 0)
+        if (seeds[i].alpha != 0)
             targets[i] = rows[i].slope;
 
     // Across a fold the same triangle can carry two roots with opposite orientation.
@@ -324,9 +332,8 @@ inline double sample(const Scene *scene, const Intersection &x, const Point &y,
             seeds[i].alpha = 0;
             continue;
         }
+        /* Inverts the CDF of slopePdf, uniform in azimuth */
         const Point2 u = sampler->next2D();
-        if (!(u.x >= 0 && u.x < 1))
-            return 0;
         const Float radius = seeds[i].alpha * std::sqrt(u.x / (1 - u.x));
         const Float phi = 2 * M_PI * u.y;
         targets[i] = Vector2(std::cos(phi), std::sin(phi)) * radius;
@@ -352,7 +359,7 @@ inline double pdf(const Scene *scene, const Intersection &x, const Point &y,
     if (!seed(scene, x, y, (int) path.size(), seeds, initial) || initial.size() != path.size())
         return 0;
     for (size_t i = 0; i < path.size(); ++i) {
-        if (path[i].shape != initial[i].shape || path[i].instance)
+        if (path[i].shape != initial[i].shape || path[i].instance != initial[i].instance)
             return 0;
         if (path[i].measure == EDiscrete)
             seeds[i].alpha = 0;

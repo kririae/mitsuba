@@ -62,8 +62,7 @@ private:
     public:
         ManifoldConnection(const MNEE &integrator, const RadianceQueryRecord &rRec)
             : m_integrator(integrator), m_rRec(rRec), m_scene(rRec.scene),
-              m_enabled(!rRec.medium && !m_scene->hasMedia()
-                  && !m_scene->getEmitters().empty()),
+              m_enabled(!rRec.medium && !m_scene->hasMedia()),
               m_receiver(false), m_active(false) { }
 
         Spectrum begin(const Intersection &its, const BSDF *bsdf, bool canConnect) {
@@ -105,7 +104,7 @@ private:
                 return 1.0f;
 
             double pdf = mnee::pdf(m_scene, m_x, y.p, m_path);
-            if (!(pdf > 0))
+            if (pdf == 0)
                 return 1.0f;
 
             return weights(m_path, y, m_xPdf, m_prefix, lightPdf, bsdfPdf, pdf).ordinary;
@@ -125,7 +124,10 @@ private:
             return i + 1 < path.size() ? -path[i+1].toWorld(path[i+1].wi) : last;
         }
 
-        /* |d(slope)/d(omega_o)| of an ideal transmission, at zero slope. */
+        /* kappa = |ds/domega_o| at s = 0, with s the half-vector slope of
+           linearize(). An ideal transmission of probability P has the density
+           P * kappa * delta(s) per solid angle, so kappa takes the delta of the
+           BSDF to the slope measure of mnee::sample. */
         static double slopeJacobian(const Intersection &p, const Vector &wo) {
             double cosWi = Frame::cosTheta(p.wi);
             double cosWo = dot(p.shFrame.n, wo);
@@ -133,12 +135,14 @@ private:
             if (cosWi < 0)
                 eta = 1.0 / eta;
             double hz = cosWi + eta * cosWo;
-            return hz == 0 ? 0.0 : eta * eta * std::abs(cosWo) / (hz * hz);
+            return eta * eta * std::abs(cosWo) / (hz * hz);
         }
 
         struct Weights {
+            /* Share of light and BSDF sampling together */
             Float ordinary;
-            /* Outside the range of Float for long chains of sharp interfaces */
+            /* Turns the throughput of connect() into the manifold estimate.
+               Outside the range of Float for long chains of sharp interfaces */
             double manifoldFactor;
         };
 
@@ -169,16 +173,22 @@ private:
             return !m_scene->rayIntersect(Ray(y.ref, y.d, std::nextafter(hit.t, end), end, y.time));
         }
 
-        /* prefix is the BSDF sampling density of all vertices but the last.
-           solutionPdf is the value of mnee::sample and mnee::pdf. */
+        /* Power heuristic between three strategies, with densities of (P, Y)
+           per unit area given X. P_k is the last interface and
+               G = |cos Y| / d^2 * prod_i |cos P_i| / d_i^2,
+           times kappa at each ideal interface. xPdf is the BSDF direction
+           density at X, prefix = prod_{i<k} p(P_i) and a = xPdf * prefix * G.
+               light sampling at P_k   l = a * lightPdf
+               BSDF sampling at P_k    b = a * bsdfPdf
+               manifold connection     m = areaPdf(Y) * solutionPdf
+           trace already divides the ordinary share between l and b, so that
+           share is (l^2 + b^2) / (l^2 + b^2 + m^2). The manifold estimate is
+           throughput * G / m, weighted by m^2 / (l^2 + b^2 + m^2). */
         Weights weights(const mnee::Chain &path, const DirectSamplingRecord &y,
                 Float xPdf, double prefix, Float lightPdf, Float bsdfPdf,
                 double solutionPdf) const {
             const Weights ordinaryOnly = { 1.0f, 0.0 };
             const Intersection &p = path.back();
-            if (!(xPdf > 0 && prefix > 0 && lightPdf >= 0 && bsdfPdf >= 0
-                    && solutionPdf > 0 && y.dist > Epsilon))
-                return ordinaryOnly;
 
             Ray ray(p.p, y.d, Epsilon, y.dist * (1 + ShadowEpsilon), p.time);
             Intersection hit;
@@ -189,8 +199,6 @@ private:
             PositionSamplingRecord position(hit);
             position.object = hit.shape->getEmitter();
             Float areaPdf = m_scene->pdfEmitterPosition(position);
-            if (!(areaPdf > 0))
-                return ordinaryOnly;
 
             double geometry = absDot(y.n, y.d) / ((double) y.dist * y.dist);
             for (size_t i = 0; i < path.size(); ++i) {
@@ -200,25 +208,20 @@ private:
                     geometry *= slopeJacobian(v, outgoing(path, i, y.d));
             }
 
-            /* trace already splits the ordinary share by the power heuristic. */
             double a = xPdf * geometry * prefix;
             double l = a * lightPdf;
             double b = a * bsdfPdf;
             double m = areaPdf * solutionPdf;
             double ordinary = l*l + b*b;
             double sum = ordinary + m*m;
-            double manifoldFactor = geometry * m / sum;
-            if (!std::isnormal(manifoldFactor))
-                return ordinaryOnly;
-            return { (Float) (ordinary / sum), manifoldFactor };
+            return { (Float) (ordinary / sum), geometry * m / sum };
         }
 
         Spectrum connect(const Intersection &x, const BSDF *bsdf) const {
             Sampler *sampler = m_integrator.m_auxiliary.get();
             PositionSamplingRecord position(x.time);
             m_scene->sampleEmitterPosition(position, sampler->next2D());
-            if (position.measure != EArea || !(position.pdf > 0)
-                    || !isAreaLight(position.object))
+            if (!isAreaLight(position.object))
                 return Spectrum(0.0f);
 
             const int maxInterfaces = m_integrator.m_maxDepth < 0
@@ -226,15 +229,13 @@ private:
             mnee::Chain path;
             double solutionPdf = mnee::sample(m_scene, x, position.p, sampler,
                 maxInterfaces, path);
-            if (!(solutionPdf > 0))
+            if (solutionPdf == 0)
                 return Spectrum(0.0f);
 
             DirectSamplingRecord y(path.back().p, x.time);
             static_cast<PositionSamplingRecord &>(y) = position;
             y.d = y.p - y.ref;
             y.dist = y.d.length();
-            if (!(y.dist > Epsilon))
-                return Spectrum(0.0f);
             y.d /= y.dist;
             if (!transmits(path.back(), y))
                 return Spectrum(0.0f);
@@ -246,6 +247,8 @@ private:
                 return Spectrum(0.0f);
 
             const Emitter *light = static_cast<const Emitter *>(y.object);
+            /* Radiance and BSDF values along the path. weights() supplies the
+               geometry and the sampling density of Y and P. */
             typedef TSpectrum<double, SPECTRUM_SAMPLES> Product;
             Product value(light->evalPosition(y) * INV_PI * bsdf->eval(diffuse));
             double prefix = 1;
@@ -270,8 +273,6 @@ private:
                 ? 0.0f : m_scene->pdfEmitterDirect(y);
             Weights w = weights(path, y, bsdf->pdf(diffuse), prefix, lightPdf,
                 lastPdf, solutionPdf);
-            if (w.manifoldFactor == 0)
-                return Spectrum(0.0f);
             return Spectrum(value * w.manifoldFactor);
         }
 

@@ -182,8 +182,7 @@ public:
      * must be built.
      *
      * \param radius
-     *    Inclusive bound on the distance from \c query. A negative or NaN
-     *    bound finds nothing.
+     *    Non-negative inclusive bound on the distance from \c query
      *
      * \param ref
      *    Origin that defines \c its.t and \c its.wi. Visibility from

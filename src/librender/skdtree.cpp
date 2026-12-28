@@ -264,10 +264,6 @@ static Point2d closestBarycentric(const Point3d &p, const Point3d &a,
 
 bool ShapeKDTree::closestPoint(const TriMesh *mesh, const Point &query, Float radius,
         const Point &ref, Float time, Intersection &its) const {
-    Assert(isBuilt());
-    if (!(radius >= 0))
-        return false;
-
     IntersectionCache cache;
     cache.primIndex = KNoTriangleFlag;
 
@@ -334,7 +330,7 @@ bool ShapeKDTree::closestPoint(const TriMesh *mesh, const Point &query, Float ra
 
     const Vector d = closest - ref;
     its.t = d.length();
-    if (!(its.t > 0))
+    if (its.t == 0)
         return false;
 
     fillIntersectionRecord<true>(Ray(ref, d / its.t, time), &cache, its);

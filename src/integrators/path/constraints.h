@@ -83,7 +83,7 @@ inline bool parameterize(const Seed &seed, const Intersection &p, Constraint &c)
     c.edgeV = positions[tri.idx[2]] - origin;
     Vector normal = cross(c.edgeU, c.edgeV);
     c.area = normal.length();
-    if (!(c.area > 0))
+    if (c.area == 0)
         return false;
 
     const Normal *normals = seed.mesh->getVertexNormals();
@@ -96,7 +96,7 @@ inline bool parameterize(const Seed &seed, const Intersection &p, Constraint &c)
         Vector n0 = normals[tri.idx[0]];
         Vector a = normals[tri.idx[1]] - n0, b = normals[tri.idx[2]] - n0;
         Float length = (n0 + a*u + b*v).length();
-        if (!(length > 0))
+        if (length == 0)
             return false;
         c.dnu = (a - n*dot(n, a)) / length;
         c.dnv = (b - n*dot(n, b)) / length;
@@ -107,6 +107,10 @@ inline bool parameterize(const Seed &seed, const Intersection &p, Constraint &c)
 /**
  * \brief Linearize the half-vector slope constraints of a chain
  *
+ * With P_0 = X and P_{k+1} = Y fixed, vertex i constrains the slope
+ * s_i = h_xy / h_z of h = wi + eta wo in its shading frame. s_i depends only on
+ * P_{i-1}, P_i and P_{i+1}, so ds/dP is block tridiagonal with 2x2 blocks.
+ *
  * Every vertex of \c path carries \c t and \c wi of the segment from its
  * predecessor. \c targets is empty or holds one slope per vertex. The
  * determinant is that of the joint slope Jacobian per surface area.
@@ -115,8 +119,6 @@ inline bool linearize(const Point &x, const Point &y, const std::vector<Seed> &s
         const Chain &path, const std::vector<Vector2> &targets,
         std::vector<Constraint> &rows, double &determinant) {
     const size_t size = path.size();
-    if (size == 0 || seeds.size() != size || (!targets.empty() && targets.size() != size))
-        return false;
 
     rows.resize(size);
     for (size_t i = 0; i < size; ++i) {
@@ -148,13 +150,13 @@ inline bool linearize(const Point &x, const Point &y, const std::vector<Seed> &s
             for (size_t j = 0; j < size; ++j)
                 wo += path[j].toWorld(path[j].wi) * path[j].t;
             ro = wo.length();
+            if (ro == 0)
+                return false;
             wo /= ro;
         } else {
             wo = -path[i+1].toWorld(path[i+1].wi);
             ro = path[i+1].t;
         }
-        if (!(ri > 0 && ro > 0))
-            return false;
         c.wi = wi;
         c.wo = wo;
         c.minDistance = std::min(ri, ro);
@@ -209,7 +211,9 @@ inline bool linearize(const Point &x, const Point &y, const std::vector<Seed> &s
             c.residual = BlockVector(targets[i].x - c.slope.x, targets[i].y - c.slope.y);
     }
 
-    // Block elimination, leaving the inverse Schur complement in each diagonal
+    /* Block elimination, leaving the inverse Schur complement in each diagonal.
+       The determinant is the product of those of the complements, and dividing
+       by each parameter area changes its measure to surface area. */
     determinant = 1;
     for (size_t i = 0; i < size; ++i) {
         Constraint &c = rows[i];
@@ -220,7 +224,7 @@ inline bool linearize(const Point &x, const Point &y, const std::vector<Seed> &s
         }
         const double det = c.diagonal.determinant();
         determinant *= det / c.area;
-        if (!(std::abs(det) > 0 && std::isfinite(det)))
+        if (det == 0)
             return false;
         c.diagonal = c.diagonal.inverse().eval();
     }
@@ -235,7 +239,7 @@ inline bool linearize(const Point &x, const Point &y, const std::vector<Seed> &s
             + c.edgeV * static_cast<Float>(step.y());
     }
 
-    return std::abs(determinant) > 0 && std::isfinite(determinant);
+    return true;
 }
 
 } // namespace mnee
