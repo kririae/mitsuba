@@ -75,6 +75,7 @@ public:
         if (sensor->getSampler()->getClass()->getName() != "IndependentSampler")
             Log(EError, "SHaRC requires the independent sampler!");
 
+        bool success = true;
         if (m_updateFraction > 0) {
             const Film *film = sensor->getFilm();
             m_pixelAngle = 2 * std::tan(degToRad(static_cast<const PerspectiveCamera *>(
@@ -86,16 +87,15 @@ public:
                 Log(EError, "Too many pixels for 32-bit cell indices!");
             m_grid.reset(new HashGrid((size_t) size.x * size.y * 8));
             m_updating = true;
-            bool success = SamplingIntegrator::render(scene, queue, job,
-                sceneResID, sensorResID, samplerResID);
+            success = SamplingIntegrator::render(scene, queue, job,
+                sceneResID, sensorResID, samplerResID) && !job->isCancelRequested();
             m_updating = false;
-            if (!success || job->isCancelRequested())
-                return false;
         }
 
         /* The first render waited for every update. Resolve the means lazily. */
-        bool success = SamplingIntegrator::render(scene, queue, job,
-            sceneResID, sensorResID, samplerResID);
+        if (success)
+            success = SamplingIntegrator::render(scene, queue, job,
+                sceneResID, sensorResID, samplerResID);
         m_grid.reset();
         return success;
     }
@@ -204,7 +204,9 @@ private:
                     && (type & (front ? BSDF::EFrontSide : BSDF::EBackSide))) {
                 const int level = std::ilogb(distance(camera, its.p) * m_pixelAngle);
                 const Float width = std::ldexp(m_cellSize, level);
-                const Spectrum albedo = bsdf->getDiffuseReflectance(its);
+                /* A composite BSDF's default reflectance query assumes the front side. */
+                const BSDFSamplingRecord normal(its, Vector(0, 0, front ? 1 : -1));
+                const Spectrum albedo = bsdf->eval(normal) * M_PI;
 
                 if ((path || its.t >= width) && albedo.min() > 0) {
                     const Normal n = front ? its.shFrame.n : -its.shFrame.n;
