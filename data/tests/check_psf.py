@@ -48,7 +48,7 @@ OBJECTS = """
     <emitter type="constant"><rgb name="radiance" value="0.125"/></emitter>"""
 
 
-def render(shapes, plugin, samples, parameters=""):
+def render(shapes, plugin, samples, parameters="", threads=4):
     scene = f"""\
 <scene version="0.6.0">
     <integrator type="{plugin}">
@@ -73,7 +73,7 @@ def render(shapes, plugin, samples, parameters=""):
         root = Path(directory)
         (root / "scene.xml").write_text(scene)
         process = subprocess.run(
-            ["mitsuba", "-p", "4", "-z", "scene.xml"],
+            ["mitsuba", "-p", str(threads), "-z", "scene.xml"],
             cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
         image = root / "scene.pfm"
         log = process.stdout.decode(errors="replace")
@@ -91,6 +91,26 @@ def render(shapes, plugin, samples, parameters=""):
         raise SystemExit(f"{plugin}: negative or non-finite radiance")
     return rgb
 
+
+# A tilted normal turns some checks away from the camera. Their black backs
+# must not receive light from the neighboring front-facing checks.
+mapped = """
+    <shape type="rectangle">
+        <transform name="toWorld"><scale value="4"/><rotate y="1" angle="180"/>
+            <translate z="5"/></transform>
+        <bsdf type="normalmap">
+            <texture name="normal" type="checkerboard">
+                <rgb name="color0" value="0.99, 0.5, 0.6"/><rgb name="color1" value="0.5, 0.5, 1"/>
+                <float name="uscale" value="4"/><float name="vscale" value="4"/>
+            </texture>
+            <bsdf type="diffuse"/>
+        </bsdf>
+    </shape>
+    <emitter type="constant"><rgb name="radiance" value="1"/></emitter>"""
+plain = render(mapped, "path", 8, threads=1)
+filtered = render(mapped, "psf", 8, '<integer name="samplesPerPass" value="8"/>', threads=1)
+if min(plain) != 0 or any(y != 0 for x, y in zip(plain, filtered) if x == 0):
+    raise SystemExit("Normal-mapped back faces must stay black")
 
 # Emission plus two reflections
 expected = 0.5 * (1 + 0.5 + 0.5 * 0.5)

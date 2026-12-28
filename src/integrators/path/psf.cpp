@@ -55,10 +55,10 @@ MTS_NAMESPACE_BEGIN
  * This trades noise for a bias that vanishes as the cells shrink (Keller, Dahm,
  * and Binder, ``Path Space Filtering'', 2014).
  *
- * A vertex can be filtered if its BSDF has a diffuse component whose
- * reflectance is nonzero in every channel. The average excludes this
- * reflectance, so that textures stay sharp. The other components of the BSDF
- * are not filtered.
+ * The diffuse response along the normal on the incident side supplies the
+ * scale in each channel. Removing it before averaging keeps textures sharp.
+ * Skip zero channels and anisotropic BSDFs, including normal and bump maps
+ * whose perturbed frames are absent from the key.
  *
  * The following is not implemented: neighborhood search and multiple levels
  * for cells with few vertices, adaptive resolution, reuse over time and
@@ -291,8 +291,12 @@ private:
             Spectrum albedo(0.0f);
 
             const bool front = Frame::cosTheta(its.wi) > 0;
-            if (diffuseVertices < m_filterVertex && hasDiffuse(bsdf, front)) {
-                albedo = bsdf->getDiffuseReflectance(its);
+            if (diffuseVertices < m_filterVertex &&
+                    (bsdf->getType() & (BSDF::EDiffuseReflection | BSDF::EAnisotropic))
+                        == BSDF::EDiffuseReflection) {
+                /* A composite BSDF's default reflectance query assumes the front side. */
+                BSDFSamplingRecord normal(its, Vector(0, 0, front ? 1 : -1));
+                albedo = evalDiffuse(bsdf, normal) * M_PI;
 
                 /* What enters the cell is divided by the albedo */
                 if (albedo.min() > 0 && ++diffuseVertices == m_filterVertex) {
@@ -419,15 +423,6 @@ private:
             m_grid->add(sample.cell, cellValue);
 
         return sample;
-    }
-
-    static bool hasDiffuse(const BSDF *bsdf, bool front) {
-        const unsigned int mask = BSDF::EDiffuseReflection
-            | (front ? BSDF::EFrontSide : BSDF::EBackSide);
-        for (int i = 0; i < bsdf->getComponentCount(); ++i)
-            if ((bsdf->getType(i) & mask) == mask)
-                return true;
-        return false;
     }
 
     static Spectrum evalDiffuse(const BSDF *bsdf, BSDFSamplingRecord &bRec) {
