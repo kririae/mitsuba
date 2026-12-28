@@ -37,6 +37,29 @@ struct HashGridKey {
     int32_t fingerprint;
 };
 
+/// Hash a position in cell units, its grid level, normal and optional depth budget
+inline HashGridKey hashGridKey(const Point &cell, int level, const Normal &n,
+        const Point2 &normalSample, int remainingDepth = -1) {
+    /* Steps of a quarter turn in azimuth and of 1/2 in height, so that the
+       normals of axis-aligned surfaces are not split over several cells */
+    const Float phi = (n.x == 0 && n.y == 0) ? 0 : std::atan2(n.y, n.x);
+    const int azimuth = math::modulo(math::floorToInt(
+        phi * 4 * INV_TWOPI + normalSample.x), 4);
+    const int height = n.z >= 0.5f ? 3 : math::floorToInt((n.z + 1) * 2 + normalSample.y);
+
+    /* Keep the low bits, since tiny cells can exceed the range of an integer */
+    auto word = [](Float x) { return (uint32_t) (int64_t) std::floor(x); };
+    uint64_t hash = sampleTEA(word(cell.x), word(cell.y));
+    hash = sampleTEA((uint32_t) hash ^ word(cell.z),
+        (uint32_t) (hash >> 32) ^ (uint32_t) (level * 16 + height * 4 + azimuth));
+
+    if (remainingDepth > 0)
+        hash = sampleTEA((uint32_t) hash, (uint32_t) (hash >> 32) ^ remainingDepth);
+
+    const int32_t fingerprint = (int32_t) (hash >> 32);
+    return HashGridKey { (uint32_t) hash, fingerprint != 0 ? fingerprint : 1 };
+}
+
 /**
  * \brief Compute the key of a vertex, following Algorithm 1 of "Massively
  * Parallel Path Space Filtering" by Binder, Fricke, and Keller
@@ -66,21 +89,7 @@ inline HashGridKey hashGridKey(const Point &p, const Frame &tangentFrame,
     level = std::ilogb((length + distance(origin, jittered)) * pixelAngle);
     const Point cell = jittered / std::ldexp(cellSize, level);
 
-    /* Steps of a quarter turn in azimuth and of 1/2 in height, so that the
-       normals of axis-aligned surfaces are not split over several cells */
-    const Float phi = (n.x == 0 && n.y == 0) ? 0 : std::atan2(n.y, n.x);
-    const int azimuth = math::modulo(math::floorToInt(
-        phi * 4 * INV_TWOPI + normalSample.x), 4);
-    const int height = n.z >= 0.5f ? 3 : math::floorToInt((n.z + 1) * 2 + normalSample.y);
-
-    /* Keep the low bits, since tiny cells can exceed the range of an integer */
-    auto word = [](Float x) { return (uint32_t) (int64_t) std::floor(x); };
-    uint64_t hash = sampleTEA(word(cell.x), word(cell.y));
-    hash = sampleTEA((uint32_t) hash ^ word(cell.z),
-        (uint32_t) (hash >> 32) ^ (uint32_t) (level * 16 + height * 4 + azimuth));
-
-    const int32_t fingerprint = (int32_t) (hash >> 32);
-    return HashGridKey { (uint32_t) hash, fingerprint != 0 ? fingerprint : 1 };
+    return hashGridKey(cell, level, n, normalSample);
 }
 
 /// Concurrent hash table that averages values over the vertices with equal keys
@@ -104,7 +113,7 @@ public:
      *         permitted number of probing steps
      */
     int insert(const HashGridKey &key) {
-        for (uint32_t i = 0; i < 32; ++i) {
+        for (uint32_t i = 0; i < maxProbes; ++i) {
             const size_t index = (key.index + i) & (m_cells.size() - 1);
             Cell &cell = m_cells[index];
 
@@ -115,6 +124,20 @@ public:
                 atomicAdd(&cell.count, 1);
                 return (int) index;
             }
+        }
+        return -1;
+    }
+
+    /// Read a frozen table without creating cells or counting queries
+    int lookup(const HashGridKey &key, int minSamples) const {
+        for (uint32_t i = 0; i < maxProbes; ++i) {
+            const size_t index = (key.index + i) & (m_cells.size() - 1);
+            const Cell &cell = m_cells[index];
+            const int32_t fingerprint = cell.fingerprint.load(std::memory_order_relaxed);
+            if (fingerprint == 0)
+                break;
+            if (fingerprint == key.fingerprint)
+                return cell.count >= minSamples ? (int) index : -1;
         }
         return -1;
     }
@@ -131,6 +154,8 @@ public:
     }
 
 private:
+    static const uint32_t maxProbes = 32;
+
     struct Cell {
         std::atomic<int32_t> fingerprint;
         int32_t count;
