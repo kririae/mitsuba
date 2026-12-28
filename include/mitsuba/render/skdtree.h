@@ -175,6 +175,25 @@ public:
      */
     bool rayIntersect(const Ray &ray) const;
 
+    /**
+     * \brief Find the point of a triangle mesh that is closest to \c query
+     *
+     * Equidistant triangles resolve to the lowest triangle index. The tree
+     * must be built.
+     *
+     * \param radius
+     *    Non-negative inclusive bound on the distance from \c query
+     *
+     * \param ref
+     *    Origin that defines \c its.t and \c its.wi. Visibility from
+     *    it is not tested.
+     *
+     * \return \c false if the tree holds no non-degenerate triangle of
+     *    \c mesh within \c radius, or if the closest point equals \c ref
+     */
+    bool closestPoint(const TriMesh *mesh, const Point &query, Float radius,
+            const Point &ref, Float time, Intersection &its) const;
+
 #if defined(MTS_HAS_COHERENT_RT)
     /**
      * \brief Intersect four rays with the stored triangle meshes while making

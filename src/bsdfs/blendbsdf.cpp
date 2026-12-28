@@ -263,6 +263,10 @@ public:
         }
     }
 
+    Float getComponentEta(int component) const {
+        return m_bsdfs[m_indices[component].first]->getEta();
+    }
+
     Float getRoughness(const Intersection &its, int component) const {
         int bsdfIndex = m_indices[component].first;
         component = m_indices[component].second;
