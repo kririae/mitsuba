@@ -3,6 +3,7 @@
 
     Copyright (c) 2007-2014 by Wenzel Jakob
     Copyright (c) 2017 by ETH Zurich, Thomas Mueller.
+    Copyright (c) 2020 by Alexander Rath.
 
     Mitsuba is free software; you can redistribute it and/or modify
     it under the terms of the GNU General Public License Version 3
@@ -60,7 +61,13 @@ private:
 
 static void addToAtomicFloat(std::atomic<Float>& var, Float val) {
     auto current = var.load();
-    while (!var.compare_exchange_weak(current, current + val));
+    Float next;
+    do {
+        next = current + val;
+        /* A squared estimate can overflow once splatted or summed */
+        if (!std::isfinite(next))
+            return;
+    } while (!var.compare_exchange_weak(current, next));
 }
 
 inline Float logistic(Float x) {
@@ -97,6 +104,10 @@ public:
     }
 
     void step(Float gradient) {
+        /* An overflowing gradient would turn the variable into NaN */
+        if (!std::isfinite(gradient * gradient))
+            return;
+
         ++m_state.iter;
 
         Float actualLearningRate = m_hparams.learningRate * std::sqrt(1 - std::pow(m_hparams.beta2, m_state.iter)) / (1 - std::pow(m_hparams.beta1, m_state.iter));
@@ -155,6 +166,13 @@ enum class ESpatialFilter {
 enum class EDirectionalFilter {
     ENearest,
     EBox,
+};
+
+/// What the guiding distribution approximates [Rath et al. 2020]
+enum class EDistribution {
+    ERadiance,
+    ESimple,
+    EFull,
 };
 
 class QuadTreeNode {
@@ -344,19 +362,25 @@ public:
     }
 
     // Ensure that each quadtree node's sum of irradiance estimates
-    // equals that of all its children.
-    void build(std::vector<QuadTreeNode>& nodes) {
+    // equals that of all its children. With secondMoment, the leaves hold
+    // sums of squares, and become sqrt(sum * area) [Rath et al. 2020, Eq. 28].
+    void build(std::vector<QuadTreeNode>& nodes, bool secondMoment, Float area = 1) {
+        const Float childArea = area / 4;
+
         for (int i = 0; i < 4; ++i) {
             // During sampling, all irradiance estimates are accumulated in
             // the leaves, so the leaves are built by definition.
             if (isLeaf(i)) {
+                if (secondMoment) {
+                    setSum(i, std::sqrt(sum(i) * childArea));
+                }
                 continue;
             }
 
             QuadTreeNode& c = nodes[child(i)];
 
             // Recursively build each child such that their sum becomes valid...
-            c.build(nodes);
+            c.build(nodes, secondMoment, childArea);
 
             // ...then sum up the children's sums.
             Float sum = 0;
@@ -519,11 +543,11 @@ public:
         return m_nodes.capacity() * sizeof(QuadTreeNode) + sizeof(*this);
     }
 
-    void build() {
+    void build(bool secondMoment) {
         auto& root = m_nodes[0];
 
         // Build the quadtree recursively, starting from its root.
-        root.build(m_nodes);
+        root.build(m_nodes, secondMoment);
 
         // Ensure that the overall sum of irradiance estimates equals
         // the sum of irradiance estimates found in the quadtree.
@@ -609,8 +633,8 @@ public:
         return {(cosTheta + 1) / 2, phi / (2 * M_PI)};
     }
 
-    void build() {
-        building.build();
+    void build(bool secondMoment) {
+        building.build(secondMoment);
         sampling = building;
     }
 
@@ -1092,6 +1116,17 @@ public:
         m_bsdfSamplingFraction = props.getFloat("bsdfSamplingFraction", 0.5f);
         m_sppPerPass = getInt("sppPerPass", 4, 1, maxSamples);
 
+        const std::string distribution = props.getString("distribution", "radiance");
+        if (distribution == "radiance") {
+            m_distribution = EDistribution::ERadiance;
+        } else if (distribution == "simple") {
+            m_distribution = EDistribution::ESimple;
+        } else if (distribution == "full") {
+            m_distribution = EDistribution::EFull;
+        } else {
+            Log(EError, "Unknown distribution \"%s\"", distribution.c_str());
+        }
+
         const std::string budgetType = props.getString("budgetType", "seconds");
         if (budgetType == "spp") {
             m_budgetType = ESpp;
@@ -1169,7 +1204,8 @@ public:
         Log(EInfo, "Building distributions for sampling.");
 
         // Build distributions
-        m_sdTree->forEachDTreeWrapperParallel([](DTreeWrapper* dTree) { dTree->build(); });
+        const bool secondMoment = m_distribution != EDistribution::ERadiance;
+        m_sdTree->forEachDTreeWrapperParallel([secondMoment](DTreeWrapper* dTree) { dTree->build(secondMoment); });
 
         // Gather statistics
         int maxDepth = 0;
@@ -1334,6 +1370,9 @@ public:
         if (!result)
             return false;
 
+        if (m_distribution == EDistribution::EFull && !m_isFinalIter)
+            updatePixelEstimate();
+
         Bitmap* squaredImage = m_squaredImage->getBitmap();
         Bitmap* image = m_image->getBitmap();
 
@@ -1377,6 +1416,59 @@ public:
             seconds, m_passesRendered, variance, ttuv, stuv);
 
         return result;
+    }
+
+    /// The authors' ad-hoc pixel estimate: the last image after iterated box filters
+    void updatePixelEstimate() {
+        const Bitmap* image = m_image->getBitmap();
+        const Vector2i size = image->getSize();
+        const int pixelCount = size.x * size.y;
+
+        m_pixelEstimate.resize(pixelCount);
+        int blackPixels = 0;
+        for (int i = 0; i < pixelCount; ++i) {
+            Spectrum pixel = image->getPixel(Point2i(i % size.x, i / size.x));
+            for (int c = 0; c < SPECTRUM_SAMPLES; ++c)
+                if (!std::isfinite(pixel[c]))
+                    pixel[c] = 0;
+            blackPixels += pixel.isZero();
+            m_pixelEstimate[i] = pixel;
+        }
+
+        /* A wider filter for images with many black pixels */
+        const Float blackDensity = 1.f / (std::sqrt(1.f - blackPixels / Float(pixelCount)) + 1e-3);
+        const int width = std::max(std::min(int(3 * blackDensity), std::min(size.x, size.y) - 1), 1);
+
+        std::vector<Float> line;
+        auto blur = [&](int first, int stride, int n) {
+            line.resize(n);
+            for (int c = 0; c < SPECTRUM_SAMPLES; ++c) {
+                for (int i = 0; i < n; ++i)
+                    line[i] = m_pixelEstimate[first + i * stride][c];
+
+                double sum = 0;
+                for (int i = -width; i <= width; ++i)
+                    sum += line[math::clamp(i, 0, n - 1)];
+
+                for (int i = 0; i < n; ++i) {
+                    m_pixelEstimate[first + i * stride][c] = (Float) (sum / (2 * width + 1));
+                    sum += line[std::min(i + width + 1, n - 1)];
+                    sum -= line[std::max(i - width, 0)];
+                }
+            }
+        };
+
+        for (int iteration = 0; iteration < 3; ++iteration) {
+            for (int x = 0; x < size.x; ++x)
+                blur(x, size.x, size.y);
+            for (int y = 0; y < size.y; ++y)
+                blur(y * size.x, 1, size.x);
+        }
+
+        for (Spectrum &pixel : m_pixelEstimate) {
+            pixel.clampNegative(); // rounding of the running sum
+            pixel += Spectrum(1e-3f);
+        }
     }
 
     bool doNeeWithSpp(int spp) {
@@ -1579,6 +1671,7 @@ public:
 
         m_images.clear();
         m_variances.clear();
+        m_pixelEstimate.clear();
 
         Log(EInfo, "Starting render job (%ix%i, " SIZE_T_FMT " %s, " SSE_STR ") ..", film->getCropSize().x, film->getCropSize().y, nCores, nCores == 1 ? "core" : "cores");
 
@@ -1685,6 +1778,15 @@ public:
             if (stop)
                 break;
 
+            /* The first iteration assumes a uniformly 50% gray image */
+            Spectrum pixelEstimate(0.5f);
+            if (!m_pixelEstimate.empty()) {
+                /* Films with high-quality edges also sample outside of the image */
+                const Vector2i size = m_image->getSize();
+                pixelEstimate = m_pixelEstimate[math::clamp(offset.y, 0, size.y - 1) * size.x
+                    + math::clamp(offset.x, 0, size.x - 1)];
+            }
+
             for (int j = 0; j < m_sppPerPass; j++) {
                 rRec.newQuery(queryType, sensor->getMedium());
                 Point2 samplePos(Point2(offset) + Vector2(rRec.nextSample2D()));
@@ -1699,7 +1801,7 @@ public:
 
                 sensorRay.scaleDifferential(diffScaleFactor);
 
-                spec *= Li(sensorRay, rRec);
+                spec *= Li(sensorRay, rRec, spec / pixelEstimate);
                 block->put(samplePos, spec, rRec.alpha);
                 squaredBlock->put(samplePos, spec * spec, rRec.alpha);
                 sampler->advance();
@@ -1787,6 +1889,11 @@ public:
     }
 
     Spectrum Li(const RayDifferential &r, RadianceQueryRecord &rRec) const {
+        return Li(r, rRec, Spectrum(1.0f));
+    }
+
+    /// relWeight is the sensor response divided by the pixel estimate
+    Spectrum Li(const RayDifferential &r, RadianceQueryRecord &rRec, const Spectrum &relWeight) const {
         struct Vertex {
             DTreeWrapper* dTree;
             Vector dTreeVoxelSize;
@@ -1798,13 +1905,14 @@ public:
             Spectrum radiance;
 
             Float woPdf, bsdfPdf, dTreePdf;
+            Float misWeight;
             bool isDelta;
 
             void record(const Spectrum& r) {
                 radiance += r;
             }
 
-            void commit(STree& sdTree, Float statisticalWeight, ESpatialFilter spatialFilter, EDirectionalFilter directionalFilter, EBsdfSamplingFractionLoss bsdfSamplingFractionLoss, Sampler* sampler) {
+            void commit(STree& sdTree, Float statisticalWeight, ESpatialFilter spatialFilter, EDirectionalFilter directionalFilter, EBsdfSamplingFractionLoss bsdfSamplingFractionLoss, EDistribution distribution, const Spectrum &relWeight, Sampler* sampler) {
                 if (!(woPdf > 0) || !radiance.isValid() || !bsdfVal.isValid()) {
                     return;
                 }
@@ -1815,7 +1923,19 @@ public:
                 if (throughput[2] * woPdf > Epsilon) localRadiance[2] = radiance[2] / throughput[2];
                 Spectrum product = localRadiance * bsdfVal;
 
-                DTreeRecord rec{ ray.d, localRadiance.average(), product.average(), woPdf, bsdfPdf, dTreePdf, statisticalWeight, isDelta };
+                Float target = localRadiance.average();
+                Float lossValue = product.average();
+                if (distribution != EDistribution::ERadiance) {
+                    /* radiance includes the path throughput, so this is the
+                       full integrand relative to the pixel value */
+                    lossValue = (radiance * relWeight * woPdf).average();
+                    target = distribution == EDistribution::EFull ? lossValue : product.average();
+                    if (misWeight > 0) // MIS compensation
+                        target *= misWeight;
+                    target *= target; // second moment
+                }
+
+                DTreeRecord rec{ ray.d, target, lossValue, woPdf, bsdfPdf, dTreePdf, statisticalWeight, isDelta };
                 switch (spatialFilter) {
                     case ESpatialFilter::ENearest:
                         dTree->record(rec, directionalFilter, bsdfSamplingFractionLoss);
@@ -2089,10 +2209,11 @@ public:
                                         dRec.pdf,
                                         bsdfPdf,
                                         dTreePdf,
+                                        dTreePdf / woPdf,
                                         false,
                                     };
 
-                                    v.commit(*m_sdTree, 0.5f, m_spatialFilter, m_directionalFilter, m_isBuilt ? m_bsdfSamplingFractionLoss : EBsdfSamplingFractionLoss::ENone, rRec.sampler);
+                                    v.commit(*m_sdTree, 0.5f, m_spatialFilter, m_directionalFilter, m_isBuilt ? m_bsdfSamplingFractionLoss : EBsdfSamplingFractionLoss::ENone, m_distribution, relWeight, rRec.sampler);
                                 }
                             }
 
@@ -2141,6 +2262,7 @@ public:
                                 woPdf,
                                 bsdfPdf,
                                 dTreePdf,
+                                dTreePdf / woPdf,
                                 true,
                             };
 
@@ -2183,6 +2305,7 @@ public:
                                 woPdf,
                                 bsdfPdf,
                                 dTreePdf,
+                                dTreePdf / woPdf,
                                 isDelta,
                             };
 
@@ -2234,7 +2357,7 @@ public:
 
         if (nVertices > 0 && !m_isFinalIter) {
             for (int i = 0; i < nVertices; ++i) {
-                vertices[i].commit(*m_sdTree, m_nee == EKickstart && m_doNee ? 0.5f : 1.0f, m_spatialFilter, m_directionalFilter, m_isBuilt ? m_bsdfSamplingFractionLoss : EBsdfSamplingFractionLoss::ENone, rRec.sampler);
+                vertices[i].commit(*m_sdTree, m_nee == EKickstart && m_doNee ? 0.5f : 1.0f, m_spatialFilter, m_directionalFilter, m_isBuilt ? m_bsdfSamplingFractionLoss : EBsdfSamplingFractionLoss::ENone, m_distribution, relWeight, rRec.sampler);
             }
         }
 
@@ -2359,6 +2482,9 @@ private:
     std::vector<ref<Bitmap>> m_images;
     std::vector<Float> m_variances;
 
+    /// Blurred image of the last training iteration, empty before the first one
+    std::vector<Spectrum> m_pixelEstimate;
+
     /// The modes of NEE which are supported.
     enum ENee {
         ENever,
@@ -2422,6 +2548,18 @@ private:
 
     /// Maximum memory footprint of the SDTree in MB. Stops subdividing once reached. -1 to disable.
     int m_sdTreeMaxMemory;
+
+    /**
+        What the guiding distribution approximates. The following values are valid:
+        - "radiance": The incident radiance [Mueller et al. 2017].
+        - "simple":   The second moment of BSDF times incident radiance
+                      [Rath et al. 2020].
+        - "full":     The second moment of the full integrand, relative to the
+                      pixel value [Rath et al. 2020].
+        Default     = "radiance" (for reproducibility)
+        Recommended = "simple" for short renders, "full" for very long ones
+    */
+    EDistribution m_distribution;
 
     /**
         The spatial filter to use when splatting radiance samples into the SDTree.

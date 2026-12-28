@@ -13,7 +13,7 @@ args = parser.parse_args()
 training = args.integrator == "guided_path"
 
 
-def render(spp, radiance=1, inversevar=False):
+def render(spp, radiance=1, inversevar=False, distribution=None):
     eye, target = (11.5, 12) if inversevar else (10.25, 10)
     budget = f"""
         <string name="budgetType" value="spp"/>
@@ -21,6 +21,8 @@ def render(spp, radiance=1, inversevar=False):
         <integer name="sppPerPass" value="{1 if inversevar else 4}"/>""" if training else ""
     if inversevar:
         budget += '<string name="sampleCombination" value="inversevar"/>'
+    if distribution:
+        budget += f'<string name="distribution" value="{distribution}"/>'
     scene = f"""\
 <scene version="0.6.0">
     <integrator type="$integrator">
@@ -83,22 +85,26 @@ def render(spp, radiance=1, inversevar=False):
     return struct.unpack(f"{order}{32 * 32 * 3}f", pixels)
 
 
-rgb = render(64)
-if any(x < 0 or not math.isfinite(x) for x in rgb):
-    raise SystemExit("Negative or non-finite radiance")
-
 # Integrating (1 - Fresnel) cos(theta) / (pi eta^2) over directions that
 # refract onto the square gives the radiance at the center of the receiver.
-mean = statistics.mean(rgb)
-deviation = statistics.pstdev(rgb)
-print(f"{args.integrator} mean {mean:.8f}, standard deviation {deviation:.8f}")
-reference = 0.00678636
-if abs(mean - reference) > 0.10 * reference:
-    raise SystemExit("Mean radiance differs from the glass reference by more than 10%")
+def check_caustic(label, rgb):
+    if any(x < 0 or not math.isfinite(x) for x in rgb):
+        raise SystemExit(f"{label}: negative or non-finite radiance")
 
-# Ordinary paths and one untrained pass both give a deviation near 0.0068.
-if deviation > 0.004:
-    raise SystemExit("Excessive noise across the near-uniform image")
+    mean = statistics.mean(rgb)
+    deviation = statistics.pstdev(rgb)
+    print(f"{label} mean {mean:.8f}, standard deviation {deviation:.8f}")
+    reference = 0.00678636
+    if abs(mean - reference) > 0.10 * reference:
+        raise SystemExit(f"{label}: mean radiance differs from the glass reference by more than 10%")
+
+    # Ordinary paths and one untrained pass both give a deviation near 0.0068.
+    if deviation > 0.004:
+        raise SystemExit(f"{label}: excessive noise across the near-uniform image")
+
+
+rgb = render(64)
+check_caustic(args.integrator, rgb)
 
 if training:
     # The camera sees only the emitter, so every channel must equal its radiance.
@@ -107,3 +113,5 @@ if training:
     if ones != len(rgb) or zeros != len(rgb):
         raise SystemExit(f"inversevar expected {len(rgb)} channels per frame, "
                          f"got {ones} unit values at 1 spp and {zeros} zeros at 2 spp")
+
+    check_caustic(args.integrator + " distribution=full", render(64, distribution="full"))
