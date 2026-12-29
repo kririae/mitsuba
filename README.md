@@ -17,8 +17,6 @@ Mitsuba comes with a command-line interface as well as a graphical frontend to i
 
 For compilation, usage, and a full plugin reference, please see the [official documentation](http://mitsuba-renderer.org/docs.html).
 
-For a code-first tour of reservoir sampling, see [What can one pixel lend another?](src/integrators/restir/README.md)
-
 ## Releases and scenes
 
 Pre-built binaries, as well as example scenes, are available on the [Mitsuba website](http://mitsuba-renderer.org/download.html).
