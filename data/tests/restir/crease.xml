@@ -1,0 +1,42 @@
+<scene version="0.6.0">
+    <!-- A one-sample test of the MIS denominator. The left half must be
+         uniformly white right up to the crease, the right half black.
+         Counting the neighbors that face away from the light darkens
+         the white side even though the light sample never changes. -->
+    <integrator type="restir_di">
+        <integer name="candidates" value="1"/>
+    </integrator>
+    <sensor type="perspective">
+        <transform name="toWorld">
+            <lookat origin="0,0,4" target="0,0,0" up="0,1,0"/>
+        </transform>
+        <float name="fov" value="16"/>
+        <sampler type="independent">
+            <integer name="sampleCount" value="1"/>
+        </sampler>
+        <film type="hdrfilm">
+            <integer name="width" value="64"/>
+            <integer name="height" value="32"/>
+            <string name="componentFormat" value="float32"/>
+            <string name="fileFormat" value="pfm"/>
+            <boolean name="banner" value="false"/>
+            <rfilter type="box"/>
+        </film>
+    </sensor>
+    <shape type="rectangle">
+        <transform name="toWorld"><translate x="-1"/></transform>
+        <bsdf type="diffuse"><rgb name="reflectance" value="1"/></bsdf>
+    </shape>
+    <shape type="rectangle">
+        <transform name="toWorld">
+            <translate x="1"/>
+            <rotate y="1" angle="60"/>
+        </transform>
+        <bsdf type="diffuse"><rgb name="reflectance" value="1"/></bsdf>
+    </shape>
+    <emitter type="directional">
+        <vector name="direction" x="1" y="0" z="-1"/>
+        <!-- pi * sqrt(2) cancels the diffuse factor and the 45 degree cosine. -->
+        <rgb name="irradiance" value="4.44288294"/>
+    </emitter>
+</scene>
