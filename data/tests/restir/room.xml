@@ -1,0 +1,120 @@
+<scene version="0.6.0">
+    <default name="integrator" value="restir_gi"/>
+    <default name="depth" value="-1"/>
+    <default name="spp" value="32"/>
+    <default name="width" value="768"/>
+    <default name="height" value="512"/>
+
+    <integrator type="$integrator">
+        <integer name="maxDepth" value="$depth"/>
+    </integrator>
+    <sensor type="perspective">
+        <transform name="toWorld">
+            <lookat origin="-0.3,1.81,7.2" target="0,1.27,-0.8" up="0,1,0"/>
+        </transform>
+        <float name="fov" value="39"/>
+        <sampler type="independent">
+            <integer name="sampleCount" value="$spp"/>
+        </sampler>
+        <film type="hdrfilm">
+            <integer name="width" value="$width"/>
+            <integer name="height" value="$height"/>
+            <boolean name="banner" value="false"/>
+            <string name="fileFormat" value="pfm"/>
+            <string name="componentFormat" value="float32"/>
+            <rfilter type="box"/>
+        </film>
+    </sensor>
+
+    <bsdf type="diffuse" id="plaster"><rgb name="reflectance" value="0.83,0.8,0.74"/></bsdf>
+    <bsdf type="diffuse" id="clay"><rgb name="reflectance" value="0.86,0.27,0.1"/></bsdf>
+    <bsdf type="diffuse" id="jade"><rgb name="reflectance" value="0.04,0.5,0.56"/></bsdf>
+
+    <!-- Sunlight and a blue sky panel illuminate the room through the skylight. -->
+    <emitter type="directional">
+        <vector name="direction" x="1.21" y="-1" z="-1.08"/>
+        <rgb name="irradiance" value="4.1,3.2,2.3"/>
+    </emitter>
+    <shape type="rectangle">
+        <transform name="toWorld">
+            <scale x="1.8" y="1.4"/><rotate x="1" angle="104"/>
+            <translate x="0" y="5.5" z="-1"/>
+        </transform>
+        <emitter type="area"><rgb name="radiance" value="2.5,3.2,5"/></emitter>
+    </shape>
+    <shape type="rectangle">
+        <transform name="toWorld"><scale x="2.4" y="3"/><rotate x="1" angle="-90"/></transform>
+        <ref id="plaster"/>
+    </shape>
+    <shape type="rectangle">
+        <transform name="toWorld"><scale x="3" y="1.8"/><rotate y="1" angle="90"/><translate x="-2.4" y="1.8"/></transform>
+        <ref id="clay"/>
+    </shape>
+    <shape type="rectangle">
+        <transform name="toWorld"><scale x="3" y="1.8"/><rotate y="1" angle="-90"/><translate x="2.4" y="1.8"/></transform>
+        <ref id="jade"/>
+    </shape>
+    <shape type="rectangle">
+        <transform name="toWorld"><scale x="2.4" y="1.8"/><translate y="1.8" z="-3"/></transform>
+        <ref id="clay"/>
+    </shape>
+
+    <!-- The sides of the skylight. -->
+    <shape type="cube">
+        <transform name="toWorld"><scale x="0.15" y="0.1" z="2.3"/><translate z="-0.7" x="-2.25" y="3.5"/></transform>
+        <ref id="plaster"/>
+    </shape>
+    <shape type="cube">
+        <transform name="toWorld"><scale x="1.05" y="0.1" z="2.3"/><translate z="-0.7" x="1.35" y="3.5"/></transform>
+        <ref id="plaster"/>
+    </shape>
+    <shape type="cube">
+        <transform name="toWorld"><scale x="1.2" y="0.1" z="0.6"/><translate x="-0.9" y="3.5" z="-2.4"/></transform>
+        <ref id="plaster"/>
+    </shape>
+    <shape type="cube">
+        <transform name="toWorld"><scale x="2.4" y="0.1" z="2.2"/><translate y="3.5" z="3.8"/></transform>
+        <ref id="plaster"/>
+    </shape>
+
+    <shape type="cube">
+        <transform name="toWorld"><scale x="0.58" y="1.7" z="0.5"/><translate x="-1.08" y="1.7" z="-2.5"/></transform>
+        <ref id="plaster"/>
+    </shape>
+
+    <!-- Set depth to 2 to remove the light that bounces off the walls onto the stairs. -->
+    <shape type="cube">
+        <transform name="toWorld"><scale x="0.22" y="0.12" z="0.78"/><translate x="-0.66" y="0.12" z="-1.22"/></transform>
+        <ref id="plaster"/>
+    </shape>
+    <shape type="cube">
+        <transform name="toWorld"><scale x="0.22" y="0.24" z="0.78"/><translate x="-0.22" y="0.24" z="-1.22"/></transform>
+        <ref id="plaster"/>
+    </shape>
+    <shape type="cube">
+        <transform name="toWorld"><scale x="0.22" y="0.36" z="0.78"/><translate x="0.22" y="0.36" z="-1.22"/></transform>
+        <ref id="plaster"/>
+    </shape>
+    <shape type="cube">
+        <transform name="toWorld"><scale x="0.22" y="0.48" z="0.78"/><translate x="0.66" y="0.48" z="-1.22"/></transform>
+        <ref id="plaster"/>
+    </shape>
+    <shape type="cube">
+        <transform name="toWorld"><scale x="0.22" y="0.6" z="0.78"/><translate x="1.1" y="0.6" z="-1.22"/></transform>
+        <ref id="plaster"/>
+    </shape>
+    <shape type="cube">
+        <transform name="toWorld"><scale x="0.54" y="0.72" z="0.78"/><translate x="1.86" y="0.72" z="-1.22"/></transform>
+        <ref id="plaster"/>
+    </shape>
+    <shape type="sphere">
+        <point name="center" x="1.85" y="1.91" z="-1.25"/>
+        <float name="radius" value="0.47"/>
+        <ref id="plaster"/>
+    </shape>
+    <shape type="sphere">
+        <point name="center" x="-1.21" y="0.62" z="0.3"/>
+        <float name="radius" value="0.62"/>
+        <ref id="jade"/>
+    </shape>
+</scene>
