@@ -12,6 +12,7 @@ plugins += env.SharedLibrary('ptracer', ['ptracer/ptracer.cpp', 'ptracer/ptracer
 # Spatial reservoir resampling
 plugins += env.SharedLibrary('restir_di', ['restir/di.cpp'])
 plugins += env.SharedLibrary('restir_gi', ['restir/gi.cpp'])
+plugins += env.SharedLibrary('restir_pt', ['restir/pt.cpp'])
 
 # Photon mapping-based techniques
 plugins += env.SharedLibrary('photonmapper', ['photonmapper/photonmapper.cpp', 'photonmapper/bre.cpp'])
