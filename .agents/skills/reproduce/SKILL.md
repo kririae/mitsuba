@@ -29,4 +29,5 @@ Judge the implementation by the scenes it can render. Write it as a chapter the 
 ## Deliver
 
 - Keep research under `.scratch/`. Put generated files in a separate disposable directory, using `/srv/expm/KFR` for large runs. Keep source, scenes and reading notes out of that directory. Delete this run's artifacts when finished.
-- Put the renderer changes, teaching scenes and guide on a branch based on the main line. When a pull request is requested, open a new one. Keep skill changes in their own commit.
+- Keep derivations and reading guides with the research notes. Do not add a README beside the implementation or advertise the method in the project README.
+- Put renderer changes and teaching scenes on a branch based on the main line. When a pull request is requested, open a new one. Keep skill changes in their own commit.
