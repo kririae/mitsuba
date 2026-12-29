@@ -1,10 +1,13 @@
 <scene version="0.6.0">
+    <default name="resampleCamera" value="true"/>
     <default name="aperture" value="0.16"/>
     <default name="spp" value="32"/>
     <default name="width" value="768"/>
     <default name="height" value="448"/>
 
-    <integrator type="restir_pt"/>
+    <integrator type="restir_pt">
+        <boolean name="resampleCamera" value="$resampleCamera"/>
+    </integrator>
     <sensor type="thinlens">
         <transform name="toWorld">
             <lookat origin="0,1.33,5" target="0,1.2,0" up="0,1,0"/>
@@ -25,6 +28,8 @@
         </film>
     </sensor>
 
+    <!-- With resampleCamera=false, all paths at a pixel share one lens
+         sample in each pass. Look at the disks of light behind the glass. -->
     <shape type="sphere">
         <point name="center" x="-0.31" y="1.25" z="0"/>
         <float name="radius" value="0.6"/>

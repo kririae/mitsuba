@@ -3,7 +3,10 @@
     Lin et al., "Generalized Resampled Importance Sampling", 2022.
     https://graphics.cs.utah.edu/research/projects/gris/sig22_GRIS.pdf
 
-    Fix the camera hit x. We resample the rest of the walk.
+    By default the domain starts at a fixed camera hit x. In the
+    resampleCamera mode, x denotes a pixel and the stream also samples
+    the film and lens. Each candidate can then see a different surface.
+
     Let F_x(u) be the contribution of Mitsuba's path tracer when fed
     the stream u of uniform random numbers. A candidate
     includes the contributions of the entire walk, with direct lighting,
@@ -54,13 +57,48 @@ class ReSTIRPT : public SpatialIntegrator<PathPixel> {
 public:
     ReSTIRPT(const Properties &props)
         : SpatialIntegrator(props), m_candidates(props.getInteger("candidates", 4)) {
+        m_resampleCamera = props.getBoolean("resampleCamera", false);
         if (m_candidates < 1)
             Log(EError, "'candidates' must be positive");
+    }
+
+    bool preprocess(const Scene *scene, RenderQueue *queue, const RenderJob *job,
+            int sceneID, int sensorID, int samplerID) override {
+        const Film *film = scene->getFilm();
+        if (m_resampleCamera && (film->hasAlpha() ||
+                film->getReconstructionFilter()->getClass()->getName() != "BoxFilter"))
+            Log(EError, "Camera resampling integrates a box-filtered pixel without alpha");
+        return SpatialIntegrator::preprocess(scene, queue, job, sceneID, sensorID, samplerID);
+    }
+
+    void sampleCamera(const Scene *scene, Sampler *sampler, PathPixel &pixel) const override {
+        if (!m_resampleCamera) {
+            SpatialIntegrator::sampleCamera(scene, sampler, pixel);
+            return;
+        }
+
+        // Area ReSTIR (Zhang et al., 2024, §4.1). A candidate now includes
+        // the camera ray. Even the background belongs to the pixel integral.
+        pixel.position += Vector2(0.5f);
+        pixel.active = true;
     }
 
     Spectrum replay(const Scene *scene, const PathPixel &pixel, uint32_t seed) const {
         PathReplaySampler stream(seed);
         RadianceQueryRecord query(scene, &stream);
+
+        if (m_resampleCamera) {
+            // Lens vertex copy (§4.6). The film translates by an integer
+            // pixel offset. Subpixel coordinates and lens position stay fixed.
+            Point2 position = pixel.position + Vector2(stream.next2D()) - Vector2(0.5f);
+            Point2 lens = stream.next2D();
+            RayDifferential ray;
+            Spectrum weight = scene->getSensor()->sampleRayDifferential(
+                ray, position, lens, pixel.timeSample);
+            ray.scaleDifferential(pixel.differentialScale);
+            query.newQuery(RadianceQueryRecord::ERadiance, NULL);
+            return weight * m_pathTracer->Li(ray, query);
+        }
 
         // The camera pass already traced this ray and counted visible emission.
         query.newQuery(RadianceQueryRecord::ERadianceNoEmission
@@ -134,6 +172,7 @@ public:
     MTS_DECLARE_CLASS()
 private:
     int m_candidates;
+    bool m_resampleCamera;
 };
 
 MTS_IMPLEMENT_CLASS(ReSTIRPT, false, MonteCarloIntegrator)
