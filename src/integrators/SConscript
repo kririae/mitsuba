@@ -9,6 +9,12 @@ plugins += env.SharedLibrary('guided_path', ['path/guided_path.cpp'])
 plugins += env.SharedLibrary('recursive_path', ['path/recursive_path.cpp'])
 plugins += env.SharedLibrary('ptracer', ['ptracer/ptracer.cpp', 'ptracer/ptracer_proc.cpp'])
 
+# Spatial reservoir resampling
+plugins += env.SharedLibrary('restir_di', ['restir/di.cpp'])
+plugins += env.SharedLibrary('restir_gi', ['restir/gi.cpp'])
+plugins += env.SharedLibrary('restir_pt', ['restir/pt.cpp'])
+plugins += env.SharedLibrary('restir_conditional', ['restir/conditional.cpp'])
+
 # Photon mapping-based techniques
 plugins += env.SharedLibrary('photonmapper', ['photonmapper/photonmapper.cpp', 'photonmapper/bre.cpp'])
 plugins += env.SharedLibrary('ppm', ['photonmapper/ppm.cpp'])

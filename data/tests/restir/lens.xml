@@ -1,0 +1,148 @@
+<scene version="0.6.0">
+    <default name="resampleCamera" value="true"/>
+    <default name="aperture" value="0.16"/>
+    <default name="spp" value="32"/>
+    <default name="width" value="768"/>
+    <default name="height" value="448"/>
+
+    <integrator type="restir_pt">
+        <boolean name="resampleCamera" value="$resampleCamera"/>
+    </integrator>
+    <sensor type="thinlens">
+        <transform name="toWorld">
+            <lookat origin="0,1.33,5" target="0,1.2,0" up="0,1,0"/>
+        </transform>
+        <float name="fov" value="31"/>
+        <float name="focusDistance" value="4.48"/>
+        <float name="apertureRadius" value="$aperture"/>
+        <sampler type="independent">
+            <integer name="sampleCount" value="$spp"/>
+        </sampler>
+        <film type="hdrfilm">
+            <integer name="width" value="$width"/>
+            <integer name="height" value="$height"/>
+            <boolean name="banner" value="false"/>
+            <string name="fileFormat" value="pfm"/>
+            <string name="componentFormat" value="float32"/>
+            <rfilter type="box"/>
+        </film>
+    </sensor>
+
+    <!-- With resampleCamera=false, all paths at a pixel share one lens
+         sample in each pass. Look at the disks of light behind the glass. -->
+    <shape type="sphere">
+        <point name="center" x="-0.31" y="1.25" z="0"/>
+        <float name="radius" value="0.6"/>
+        <bsdf type="dielectric"/>
+    </shape>
+    <shape type="cylinder">
+        <point name="p0" x="-0.31" y="0.4" z="0"/>
+        <point name="p1" x="-0.31" y="0.77" z="0"/>
+        <float name="radius" value="0.36"/>
+        <bsdf type="roughconductor"><string name="material" value="Cu"/></bsdf>
+    </shape>
+    <shape type="rectangle">
+        <transform name="toWorld"><scale value="3"/><rotate x="1" angle="-90"/><translate y="0.4"/></transform>
+        <bsdf type="roughplastic"><rgb name="diffuseReflectance" value="0.12,0.09,0.06"/></bsdf>
+    </shape>
+
+    <!-- The skyline also appears upside down in the ball. -->
+    <shape type="rectangle">
+        <transform name="toWorld"><scale value="22"/><translate z="-11"/></transform>
+        <bsdf type="diffuse"><rgb name="reflectance" value="0.8"/></bsdf>
+    </shape>
+    <emitter type="point">
+        <point name="position" x="-2" y="2.75" z="-8.35"/>
+        <rgb name="intensity" value="0.15,2.5,6.5"/>
+    </emitter>
+    <emitter type="point">
+        <point name="position" x="2.95" y="2.05" z="-8.7"/>
+        <rgb name="intensity" value="2.4,0.4,0.07"/>
+    </emitter>
+    <shape type="disk">
+        <transform name="toWorld"><scale value="0.4"/><translate x="2.5" y="2.2" z="-8.2"/></transform>
+        <emitter type="area"><rgb name="radiance" value="1.75,0.65,0.18"/></emitter>
+    </shape>
+
+    <bsdf type="diffuse" id="stone"><rgb name="reflectance" value="0.024,0.035,0.05"/></bsdf>
+    <shape type="rectangle">
+        <transform name="toWorld"><scale x="20" y="3"/><translate y="-2.4" z="-8"/></transform>
+        <ref id="stone"/>
+    </shape>
+    <shape type="rectangle">
+        <transform name="toWorld"><scale x="1.8" y="2.5"/><translate x="-4.8" z="-7"/></transform>
+        <ref id="stone"/>
+    </shape>
+    <shape type="rectangle">
+        <transform name="toWorld"><scale x="0.35" y="2.5"/><translate x="-1.64" z="-7"/></transform>
+        <ref id="stone"/>
+    </shape>
+    <shape type="rectangle">
+        <transform name="toWorld"><scale x="0.8" y="1.74"/><translate x="-0.21" z="-6.7"/></transform>
+        <ref id="stone"/>
+    </shape>
+    <shape type="rectangle">
+        <transform name="toWorld"><scale x="0.54" y="1.5"/><translate x="1.2" z="-7"/></transform>
+        <ref id="stone"/>
+    </shape>
+    <shape type="rectangle">
+        <transform name="toWorld"><scale x="1.2" y="0.9"/><translate x="2.75" z="-6.4"/></transform>
+        <ref id="stone"/>
+    </shape>
+
+    <!-- Set aperture to 0.02 to resolve individual signs and discs. -->
+    <shape type="rectangle">
+        <transform name="toWorld"><scale x="0.14" y="0.35"/><translate x="-1.64" y="2.4" z="-6.4"/></transform>
+        <emitter type="area"><rgb name="radiance" value="0.05,0.44,0.57"/></emitter>
+    </shape>
+    <shape type="rectangle">
+        <transform name="toWorld"><scale x="0.6" y="0.045"/><translate x="-0.2" y="1.6" z="-6.4"/></transform>
+        <emitter type="area"><rgb name="radiance" value="0.2,0.8,1.7"/></emitter>
+    </shape>
+    <shape type="disk">
+        <transform name="toWorld"><scale value="0.13"/><translate x="-1.35" y="1.21" z="-5.8"/></transform>
+        <emitter type="area"><rgb name="radiance" value="4,0.8,0.12"/></emitter>
+    </shape>
+    <shape type="disk">
+        <transform name="toWorld"><scale value="0.17"/><translate x="-0.55" y="0.98" z="-5.8"/></transform>
+        <emitter type="area"><rgb name="radiance" value="4,1.4,0.4"/></emitter>
+    </shape>
+    <shape type="disk">
+        <transform name="toWorld"><scale value="0.15"/><translate x="-2.5" y="1.92" z="-6"/></transform>
+        <emitter type="area"><rgb name="radiance" value="3,0.65,0.15"/></emitter>
+    </shape>
+    <shape type="disk">
+        <transform name="toWorld"><scale value="0.12"/><translate x="-2.23" y="1.16" z="-4.8"/></transform>
+        <emitter type="area"><rgb name="radiance" value="0.18,2,4"/></emitter>
+    </shape>
+    <shape type="disk">
+        <transform name="toWorld"><scale value="0.1"/><translate x="1.21" y="1.5" z="-5"/></transform>
+        <emitter type="area"><rgb name="radiance" value="5,0.7,0.18"/></emitter>
+    </shape>
+    <shape type="disk">
+        <transform name="toWorld"><scale value="0.12"/><translate x="1.78" y="1.02" z="-5.9"/></transform>
+        <emitter type="area"><rgb name="radiance" value="0.25,3,4"/></emitter>
+    </shape>
+    <shape type="disk">
+        <transform name="toWorld"><scale value="0.14"/><translate x="2.65" y="0.8" z="-6"/></transform>
+        <emitter type="area"><rgb name="radiance" value="5,1.2,0.3"/></emitter>
+    </shape>
+    <shape type="disk">
+        <transform name="toWorld"><scale value="0.08"/><translate x="0.89" y="0.72" z="-4"/></transform>
+        <emitter type="area"><rgb name="radiance" value="5,2,0.3"/></emitter>
+    </shape>
+
+    <!-- Three softboxes outline the curved glass in reflection. -->
+    <shape type="rectangle">
+        <transform name="toWorld"><scale x="0.46" y="1.35"/><rotate y="1" angle="130"/><translate x="-3.5" y="1.65" z="0.45"/></transform>
+        <emitter type="area"><rgb name="radiance" value="2,6,11"/></emitter>
+    </shape>
+    <shape type="rectangle">
+        <transform name="toWorld"><scale x="0.46" y="1.35"/><rotate y="1" angle="-130"/><translate x="3.5" y="1.65" z="0.45"/></transform>
+        <emitter type="area"><rgb name="radiance" value="11,4,1.2"/></emitter>
+    </shape>
+    <shape type="rectangle">
+        <transform name="toWorld"><scale x="1.45" y="0.24"/><rotate x="1" angle="90"/><translate y="3" z="-0.6"/></transform>
+        <emitter type="area"><rgb name="radiance" value="2.7,3.6,5"/></emitter>
+    </shape>
+</scene>

@@ -1,0 +1,120 @@
+<scene version="0.6.0">
+    <default name="neighbors" value="4"/>
+    <default name="spp" value="48"/>
+    <default name="width" value="576"/>
+    <default name="height" value="384"/>
+
+    <integrator type="restir_conditional">
+        <integer name="maxDepth" value="3"/>
+        <integer name="neighbors" value="$neighbors"/>
+    </integrator>
+    <sensor type="perspective">
+        <transform name="toWorld">
+            <lookat origin="0,0,0.75" target="0,0,0" up="0,1,0"/>
+        </transform>
+        <float name="fov" value="65"/>
+        <sampler type="independent">
+            <integer name="sampleCount" value="$spp"/>
+        </sampler>
+        <film type="hdrfilm">
+            <integer name="width" value="$width"/>
+            <integer name="height" value="$height"/>
+            <boolean name="banner" value="false"/>
+            <string name="fileFormat" value="pfm"/>
+            <string name="componentFormat" value="float32"/>
+            <rfilter type="box"/>
+        </film>
+    </sensor>
+
+    <!-- The two prefixes hit the same point on the ceiling in the mirror.
+         A rough reflection can land closer to a neighbor's supporting point. -->
+    <shape type="rectangle">
+        <transform name="toWorld"><scale y="0.5"/><translate y="0.5"/></transform>
+        <bsdf type="conductor"><string name="material" value="none"/></bsdf>
+    </shape>
+    <shape type="rectangle">
+        <transform name="toWorld"><scale y="0.5"/><translate y="-0.5"/></transform>
+        <bsdf type="roughconductor">
+            <string name="material" value="none"/>
+            <float name="alpha" value="0.07"/>
+        </bsdf>
+    </shape>
+    <shape type="rectangle">
+        <transform name="toWorld">
+            <scale value="2"/><rotate x="1" angle="180"/><translate z="1.35"/>
+        </transform>
+        <bsdf type="diffuse"><rgb name="reflectance" value="0.82"/></bsdf>
+    </shape>
+
+    <!-- Two identical rows of spots, all pointing away from the floor. -->
+    <emitter type="spot">
+        <float name="cutoffAngle" value="64"/>
+        <transform name="toWorld">
+            <translate x="-1" y="0.5" z="1.21"/>
+        </transform>
+        <rgb name="intensity" value="0.23,0.024,0.014"/>
+    </emitter>
+    <emitter type="spot">
+        <float name="cutoffAngle" value="64"/>
+        <transform name="toWorld">
+            <translate x="-0.5" y="0.5" z="1.21"/>
+        </transform>
+        <rgb name="intensity" value="0.23,0.14,0.034"/>
+    </emitter>
+    <emitter type="spot">
+        <float name="cutoffAngle" value="64"/>
+        <transform name="toWorld">
+            <translate x="0" y="0.5" z="1.21"/>
+        </transform>
+        <rgb name="intensity" value="0.023,0.22,0.021"/>
+    </emitter>
+    <emitter type="spot">
+        <float name="cutoffAngle" value="64"/>
+        <transform name="toWorld">
+            <translate x="0.5" y="0.5" z="1.21"/>
+        </transform>
+        <rgb name="intensity" value="0.014,0.16,0.23"/>
+    </emitter>
+    <emitter type="spot">
+        <float name="cutoffAngle" value="64"/>
+        <transform name="toWorld">
+            <translate x="1" y="0.5" z="1.21"/>
+        </transform>
+        <rgb name="intensity" value="0.031,0.011,0.23"/>
+    </emitter>
+    <emitter type="spot">
+        <float name="cutoffAngle" value="64"/>
+        <transform name="toWorld">
+            <translate x="-1" y="-0.5" z="1.21"/>
+        </transform>
+        <rgb name="intensity" value="0.23,0.024,0.014"/>
+    </emitter>
+    <emitter type="spot">
+        <float name="cutoffAngle" value="64"/>
+        <transform name="toWorld">
+            <translate x="-0.5" y="-0.5" z="1.21"/>
+        </transform>
+        <rgb name="intensity" value="0.23,0.14,0.034"/>
+    </emitter>
+    <emitter type="spot">
+        <float name="cutoffAngle" value="64"/>
+        <transform name="toWorld">
+            <translate x="0" y="-0.5" z="1.21"/>
+        </transform>
+        <rgb name="intensity" value="0.023,0.22,0.021"/>
+    </emitter>
+    <emitter type="spot">
+        <float name="cutoffAngle" value="64"/>
+        <transform name="toWorld">
+            <translate x="0.5" y="-0.5" z="1.21"/>
+        </transform>
+        <rgb name="intensity" value="0.014,0.16,0.23"/>
+    </emitter>
+    <emitter type="spot">
+        <float name="cutoffAngle" value="64"/>
+        <transform name="toWorld">
+            <translate x="1" y="-0.5" z="1.21"/>
+        </transform>
+        <rgb name="intensity" value="0.031,0.011,0.23"/>
+    </emitter>
+</scene>
